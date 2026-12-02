@@ -3,9 +3,19 @@
 VERSION := $(shell git describe --tags --always 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 
-.PHONY: check fmt vet test netns-deps netns build
+.PHONY: check deps update fmt vet test netns-deps netns build
 
 check: fmt vet test
+
+# Updates every dependency to its latest version, then runs the gate.
+update:
+	go get -u -t ./...
+	go mod tidy
+	$(MAKE) check
+
+# Lists the dependencies that have newer versions.
+deps:
+	go list -m -u -f '{{if .Update}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' all
 
 fmt:
 	@out="$$(gofmt -l .)"; if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi

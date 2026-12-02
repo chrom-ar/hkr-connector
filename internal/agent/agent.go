@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -231,18 +232,35 @@ func (a *Agent) run(ctx context.Context, id string, cmd []string, args map[strin
 	return res.Output, map[string]any{"exit_code": res.ExitCode, "duration_ms": res.Duration.Milliseconds()}, nil
 }
 
+// MaxCopyOut is the most a copy_out sends; past it the answer is
+// ErrCopyOutTooLarge.
+const MaxCopyOut = 512 << 20
+
+// ErrCopyOutTooLarge is the answer HKr maps to a clear run error.
+var ErrCopyOutTooLarge = errors.New("copy_out_too_large")
+
 func (a *Agent) copyOut(ctx context.Context, r *tunnel.Request, id string) error {
 	tarball, err := a.Runtime.CopyOut(ctx, id, frame.String(r.Args, "path"))
 	if err != nil {
 		return err
 	}
 	defer tarball.Close()
+	return streamCapped(tarball, MaxCopyOut, r.Chunk)
+}
+
+// streamCapped sends src in chunks, and stops with ErrCopyOutTooLarge
+// before sending past max bytes.
+func streamCapped(src io.Reader, max int64, send func([]byte) error) error {
 	buf := make([]byte, 256<<10)
+	var sent int64
 	for {
-		n, err := tarball.Read(buf)
+		n, err := src.Read(buf)
 		if n > 0 {
-			if cerr := r.Chunk(append([]byte{}, buf[:n]...)); cerr != nil {
-				return cerr
+			if sent += int64(n); sent > max {
+				return ErrCopyOutTooLarge
+			}
+			if serr := send(append([]byte{}, buf[:n]...)); serr != nil {
+				return serr
 			}
 		}
 		if err == io.EOF {

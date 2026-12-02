@@ -120,7 +120,7 @@ func runCmd(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return run(ctx, state, key)
+	return run(ctx, *dir, state, key)
 }
 
 // httpClient honours HTTPS_PROXY, for corporate egress.

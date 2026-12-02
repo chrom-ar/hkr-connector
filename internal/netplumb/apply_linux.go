@@ -26,6 +26,8 @@ type Plan struct {
 	Address  netip.Prefix // the toolbox's address on it, from PickAddress
 	Gateway  netip.Addr   // the segment's router; zero for none
 	Boundary boundary.Boundary
+	// DroppedMACs are the excluded hosts' hardware addresses known so far.
+	DroppedMACs []net.HardwareAddr
 }
 
 const (
@@ -56,7 +58,7 @@ func Apply(ctx context.Context, p Plan) error {
 			return err
 		}
 	}
-	if err := run(ctx, []byte(Ruleset(p.Boundary, "eth0")), ns("nft", "-f", "-")...); err != nil {
+	if err := run(ctx, []byte(Ruleset(p.Boundary, "eth0", p.DroppedMACs)), ns("nft", "-f", "-")...); err != nil {
 		return fmt.Errorf("installing the boundary: %w", err)
 	}
 	if err := run(ctx, []byte(HostRuleset()), "nft", "-f", "-"); err != nil {
@@ -84,6 +86,22 @@ func Apply(ctx context.Context, p Plan) error {
 		}
 	}
 	return nil
+}
+
+// Refence replaces the running toolbox's rules with b's.
+func Refence(ctx context.Context, pid int, b boundary.Boundary, dropped []net.HardwareAddr) error {
+	return run(ctx, []byte(Replacement(b, "eth0", dropped)), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-f", "-")
+}
+
+// UpdateHealth replaces damage control's rules in the toolbox of pid.
+func UpdateHealth(ctx context.Context, pid int, halted, paced []netip.Addr, limit int) error {
+	return run(ctx, []byte(HealthUpdate(halted, paced, limit)), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-f", "-")
+}
+
+// UpdateDroppedMACs replaces the hardware addresses the toolbox of pid may
+// not reach.
+func UpdateDroppedMACs(ctx context.Context, pid int, macs []net.HardwareAddr) error {
+	return run(ctx, []byte(DroppedMACsUpdate(macs)), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-f", "-")
 }
 
 // Teardown removes the host end of the link and its fence; the rest goes

@@ -13,62 +13,24 @@ import (
 	"testing"
 )
 
-type vector struct {
-	ConnectorID     string `json:"connector_id"`
-	ServerPublicKey string `json:"server_public_key"`
-	ClientNonce     string `json:"client_nonce"`
-	ServerNonce     string `json:"server_nonce"`
-	ServerSig       string `json:"server_sig"`
-}
-
-func loadVector(t *testing.T) vector {
-	t.Helper()
-	raw, err := os.ReadFile("testdata/handshake.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var v vector
-	if err := json.Unmarshal(raw, &v); err != nil {
-		t.Fatal(err)
-	}
-	return v
-}
-
-// A signature HKr's own code produced with its test key.
-func TestHandshakeAgainstElixirVector(t *testing.T) {
-	v := loadVector(t)
-	pin, _ := base64.StdEncoding.DecodeString(v.ServerPublicKey)
-
-	if err := VerifyServer(pin, v.ConnectorID, v.ClientNonce, v.ServerNonce, v.ServerSig); err != nil {
-		t.Fatalf("HKr's signature did not verify: %v", err)
-	}
-}
-
 func TestRefusesUnpinnedServer(t *testing.T) {
-	v := loadVector(t)
+	v := loadV2Vectors(t)
+	tr, _, _ := v2Transcript(t, v)
 	other, _, _ := ed25519.GenerateKey(nil)
 
-	if err := VerifyServer(other, v.ConnectorID, v.ClientNonce, v.ServerNonce, v.ServerSig); err == nil {
+	if err := VerifyServer(other, tr, v.ServerSig); err == nil {
 		t.Fatal("a signature by a key other than the pinned one verified")
 	}
 }
 
 func TestServerSignatureIsNotAClientOne(t *testing.T) {
-	v := loadVector(t)
-	pin, _ := base64.StdEncoding.DecodeString(v.ServerPublicKey)
+	v := loadV2Vectors(t)
+	tr, _, _ := v2Transcript(t, v)
+	clientPub, _ := base64.StdEncoding.DecodeString(v.ClientPublicKey)
+	clientSig, _ := base64.StdEncoding.DecodeString(v.ClientSig)
 
-	if err := VerifyServer(pin, v.ConnectorID, v.ServerNonce, v.ClientNonce, v.ServerSig); err == nil {
-		t.Fatal("swapped nonces verified")
-	}
-}
-
-func TestClientSignatureMessage(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(nil)
-	sig := SignClient(priv, "c1", "aa", "bb")
-	raw, _ := base64.StdEncoding.DecodeString(sig)
-
-	if !ed25519.Verify(pub, []byte("hkr-connector/v1|client|c1|aa|bb"), raw) {
-		t.Fatal("client signature is not over HKr's message")
+	if ed25519.Verify(clientPub, tr.Message("server"), clientSig) {
+		t.Fatal("the client's signature passed as the server's")
 	}
 }
 
@@ -152,5 +114,25 @@ func TestEnrollRefusesPlainHTTPExceptLoopback(t *testing.T) {
 	if _, err := Enroll("http://hkr.example.com", "tok", "h", "v", t.TempDir(), http.DefaultClient); err == nil ||
 		!strings.Contains(err.Error(), "https") {
 		t.Fatalf("enrolled over plain HTTP: %v", err)
+	}
+}
+
+func TestSaveStateReplacesItWith0600(t *testing.T) {
+	dir := t.TempDir()
+	want := State{ConnectorID: "c1", Engagement: Engagement{LanExclusions: []string{"10.0.0.9/32"}}}
+	if err := SaveState(dir, want); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, StateFile))
+	var got State
+	if err := json.Unmarshal(raw, &got); err != nil || got.Engagement.LanExclusions[0] != "10.0.0.9/32" {
+		t.Fatalf("state %s %v", raw, err)
+	}
+	info, _ := os.Stat(filepath.Join(dir, StateFile))
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", info.Mode().Perm())
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("left behind %v", entries)
 	}
 }

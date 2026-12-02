@@ -2,12 +2,14 @@ package violations
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/chrom-ar/hkr-connector/internal/boundary"
 	"github.com/chrom-ar/hkr-connector/internal/frame"
+	"github.com/chrom-ar/hkr-connector/internal/tally"
 )
 
 func ipv4(dst string, proto byte, port uint16) []byte {
@@ -19,15 +21,10 @@ func ipv4(dst string, proto byte, port uint16) []byte {
 	return p
 }
 
-func TestParsesIPv4AndEthernetFramed(t *testing.T) {
-	e, ok := Parse(ipv4("198.51.100.7", 6, 443))
-	if !ok || e.Addr != netip.MustParseAddr("198.51.100.7") || e.Protocol != "tcp" || e.Port != 443 {
+func TestParsesIPv4(t *testing.T) {
+	e, ok := Parse(ipv4("198.51.100.7", 6, 443), nil)
+	if !ok || e.Addr != netip.MustParseAddr("198.51.100.7") || e.Protocol != "tcp" || e.Port != 443 || e.DstMAC != nil {
 		t.Fatalf("got %+v %v", e, ok)
-	}
-	frame := append(make([]byte, 12), 0x08, 0x00)
-	e, ok = Parse(append(frame, ipv4("198.51.100.8", 17, 53)...))
-	if !ok || e.Addr != netip.MustParseAddr("198.51.100.8") || e.Protocol != "udp" || e.Port != 53 {
-		t.Fatalf("ethernet-framed: %+v %v", e, ok)
 	}
 }
 
@@ -37,7 +34,7 @@ func TestParsesIPv6(t *testing.T) {
 	d := netip.MustParseAddr("2001:db8::7").As16()
 	copy(p[24:], d[:])
 	binary.BigEndian.PutUint16(p[42:], 123)
-	e, ok := Parse(p)
+	e, ok := Parse(p, nil)
 	if !ok || e.Addr != netip.MustParseAddr("2001:db8::7") || e.Port != 123 || e.Protocol != "udp" {
 		t.Fatalf("got %+v %v", e, ok)
 	}
@@ -45,7 +42,7 @@ func TestParsesIPv6(t *testing.T) {
 
 func TestGarbageIsIgnored(t *testing.T) {
 	for _, p := range [][]byte{nil, {0x45}, {0x99, 0, 0}} {
-		if _, ok := Parse(p); ok {
+		if _, ok := Parse(p, nil); ok {
 			t.Fatalf("parsed %v", p)
 		}
 	}
@@ -66,7 +63,7 @@ func TestAggregatesPerDestination(t *testing.T) {
 	a.Add(ev, t0.Add(time.Second))
 	a.Add(Event{Addr: netip.MustParseAddr("198.51.100.7"), Protocol: "tcp", Port: 80}, t0)
 
-	items := a.Flush("run1", b())
+	items := a.Flush("run1", reasonFor(b()))
 	if len(items) != 2 {
 		t.Fatalf("got %d items", len(items))
 	}
@@ -75,7 +72,7 @@ func TestAggregatesPerDestination(t *testing.T) {
 		first["reason"] != "address_not_in_scope" || first["port"] != 443 {
 		t.Fatalf("item %v", first)
 	}
-	if len(a.Flush("run1", b())) != 0 {
+	if len(a.Flush("run1", reasonFor(b()))) != 0 {
 		t.Fatal("a flush did not empty the aggregator")
 	}
 }
@@ -83,7 +80,7 @@ func TestAggregatesPerDestination(t *testing.T) {
 func TestExcludedReason(t *testing.T) {
 	a := NewAggregator(10)
 	a.Add(Event{Addr: netip.MustParseAddr("10.0.0.9"), Protocol: "tcp", Port: 22}, time.Now())
-	if r := a.Flush("run1", b())[0]["reason"]; r != "excluded" {
+	if r := a.Flush("run1", reasonFor(b()))[0]["reason"]; r != "excluded" {
 		t.Fatalf("reason %v", r)
 	}
 }
@@ -94,7 +91,7 @@ func TestOverflowIsCounted(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		a.Add(Event{Addr: netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}), Protocol: "udp", Port: 1}, now)
 	}
-	items := a.Flush("run1", b())
+	items := a.Flush("run1", reasonFor(b()))
 	if len(items) != 3 {
 		t.Fatalf("got %d items, want 2 kept and 1 overflow", len(items))
 	}
@@ -111,8 +108,8 @@ func TestPagesFitInAFrame(t *testing.T) {
 	for i := 0; i < 10000; i++ {
 		a.Add(Event{Addr: netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i)}), Protocol: "tcp", Port: 65535}, now)
 	}
-	items := a.Flush("run-0123456789", b())
-	pages := Pages(items)
+	items := a.Flush("run-0123456789", reasonFor(b()))
+	pages := tally.Pages(items)
 	total := 0
 	for _, p := range pages {
 		list := make([]any, len(p))
@@ -133,7 +130,27 @@ func TestPagesFitInAFrame(t *testing.T) {
 func TestRequeuedItemsComeBack(t *testing.T) {
 	a := NewAggregator(10)
 	a.Requeue([]map[string]any{{"address": "198.51.100.7", "count": 3}})
-	if got := a.Flush("run1", b()); len(got) != 1 || got[0]["count"] != 3 {
+	if got := a.Flush("run1", reasonFor(b())); len(got) != 1 || got[0]["count"] != 3 {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func reasonFor(b boundary.Boundary) func(Event) string {
+	return func(e Event) string {
+		if b.Excludes(e.Addr) {
+			return Excluded
+		}
+		return NotInScope
+	}
+}
+
+func TestAnL2RefusalCarriesItsHardwareAddress(t *testing.T) {
+	ipv6 := make([]byte, 40)
+	ipv6[0], ipv6[6] = 0x60, 58
+	copy(ipv6[24:40], netip.MustParseAddr("fe80::9").AsSlice())
+
+	e, ok := Parse(ipv6, net.HardwareAddr{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x09})
+	if !ok || e.Addr != netip.MustParseAddr("fe80::9") || e.DstMAC.String() != "aa:bb:cc:dd:ee:09" {
+		t.Fatalf("got %+v %v", e, ok)
 	}
 }

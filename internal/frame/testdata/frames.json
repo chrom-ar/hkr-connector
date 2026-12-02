@@ -45,5 +45,209 @@
     },
     "body_hex": "",
     "file": "hello.bin"
+  },
+  {
+    "name": "boundary_v2",
+    "header": {
+      "t": "boundary",
+      "segments": [
+        "10.77.0.0/24",
+        "fd12::/64"
+      ],
+      "interfaces": [
+        "eth0"
+      ],
+      "excluded": [
+        {
+          "prefix": "10.77.0.8/29",
+          "hosts": [
+            {
+              "ip": "10.77.0.9",
+              "mac": "aa:bb:cc:dd:ee:09"
+            },
+            {
+              "ip": "10.77.0.10",
+              "mac": "aa:bb:cc:dd:ee:01",
+              "shared": true
+            }
+          ]
+        },
+        {
+          "prefix": "10.77.0.100/32",
+          "hosts": []
+        }
+      ],
+      "requested": [
+        "10.77.0.8/29",
+        "10.77.0.100/32",
+        "10.99.0.0/16"
+      ]
+    },
+    "body_hex": "",
+    "file": "boundary_v2.bin"
+  },
+  {
+    "name": "l2_activity",
+    "header": {
+      "t": "l2_activity",
+      "items": [
+        {
+          "run_id": "r1",
+          "kind": "arp_request",
+          "target": "10.77.0.9",
+          "ethertype": "0x0806",
+          "count": 3,
+          "first_seen_at": "2026-12-02T10:00:00Z",
+          "last_seen_at": "2026-12-02T10:00:09.5Z",
+          "outside_boundary": true
+        },
+        {
+          "run_id": "r1",
+          "kind": "lldp",
+          "target": "01:80:c2:00:00:0e",
+          "ethertype": "0x88cc",
+          "count": 1,
+          "first_seen_at": "2026-12-02T10:00:00Z",
+          "last_seen_at": "2026-12-02T10:00:00Z",
+          "outside_boundary": false
+        },
+        {
+          "run_id": "r1",
+          "kind": "stp",
+          "target": "01:80:c2:00:00:00",
+          "ethertype": "llc",
+          "count": 2,
+          "first_seen_at": "2026-12-02T10:00:00Z",
+          "last_seen_at": "2026-12-02T10:00:09.5Z",
+          "outside_boundary": false,
+          "refused": true
+        },
+        {
+          "run_id": "r1",
+          "kind": "other",
+          "target": "*",
+          "ethertype": "0x0000",
+          "count": 40,
+          "first_seen_at": "2026-12-02T10:00:00Z",
+          "last_seen_at": "2026-12-02T10:00:09.5Z",
+          "outside_boundary": false
+        }
+      ]
+    },
+    "body_hex": "",
+    "file": "l2_activity.bin"
+  },
+  {
+    "name": "target_health",
+    "header": {
+      "t": "target_health",
+      "items": [
+        {
+          "run_id": "r1",
+          "address": "10.77.0.50",
+          "state": "paced",
+          "reason": "latency_climb",
+          "baseline_ms": 12,
+          "current_ms": 480,
+          "error_rate": 0.25,
+          "limit_pps": 50,
+          "changed_at": "2026-12-02T10:00:00Z"
+        },
+        {
+          "run_id": "r1",
+          "address": "10.77.0.51",
+          "state": "halted",
+          "reason": "unreachable_after_load",
+          "baseline_ms": 3,
+          "current_ms": 0,
+          "error_rate": 1,
+          "changed_at": "2026-12-02T10:00:09.5Z"
+        }
+      ]
+    },
+    "body_hex": "",
+    "file": "target_health.bin"
+  },
+  {
+    "name": "target_health_released",
+    "header": {
+      "t": "target_health",
+      "items": [
+        {
+          "run_id": "r1",
+          "address": "10.77.0.51",
+          "state": "ok",
+          "reason": "released",
+          "baseline_ms": 3,
+          "current_ms": 3,
+          "error_rate": 0,
+          "changed_at": "2026-12-02T10:00:09.5Z"
+        }
+      ]
+    },
+    "body_hex": "",
+    "file": "target_health_released.bin"
+  },
+  {
+    "name": "req_release",
+    "header": {
+      "t": "req",
+      "id": 12,
+      "op": "release",
+      "args": {
+        "run_id": "r1",
+        "address": "10.77.0.51"
+      }
+    },
+    "body_hex": "",
+    "file": "req_release.bin"
+  },
+  {
+    "name": "res_not_halted",
+    "header": {
+      "t": "res",
+      "id": 12,
+      "ok": false,
+      "err": "not_halted"
+    },
+    "body_hex": "",
+    "file": "res_not_halted.bin"
+  },
+  {
+    "name": "res_copy_out_too_large",
+    "header": {
+      "t": "res",
+      "id": 13,
+      "ok": false,
+      "err": "copy_out_too_large"
+    },
+    "body_hex": "",
+    "file": "res_copy_out_too_large.bin"
+  },
+  {
+    "name": "ready_v2",
+    "header": {
+      "t": "ready",
+      "heartbeat_s": 15,
+      "lan_exclusions": [
+        "10.77.0.8/29",
+        "10.77.0.100/32",
+        "10.99.0.0/16"
+      ]
+    },
+    "body_hex": "",
+    "file": "ready_v2.bin"
+  },
+  {
+    "name": "exclusions",
+    "header": {
+      "t": "exclusions",
+      "lan_exclusions": [
+        "10.77.0.8/29",
+        "10.77.0.200/32"
+      ]
+    },
+    "body_hex": "",
+    "file": "exclusions.bin"
   }
 ]

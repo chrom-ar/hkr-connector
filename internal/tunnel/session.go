@@ -10,6 +10,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/chrom-ar/hkr-connector/internal/frame"
+	"github.com/chrom-ar/hkr-connector/internal/seal"
 )
 
 const (
@@ -23,14 +24,18 @@ const (
 var errClosed = errors.New("tunnel: session closed")
 
 // Session is one authenticated socket to HKr. Pings and pongs go out ahead
-// of everything else, so a long stream never starves the heartbeat.
+// of everything else, so a long stream never starves the heartbeat. Frames
+// are sealed by the writer, in wire order, because the sequence number in
+// each tag is implicit.
 type Session struct {
-	ws      *websocket.Conn
-	handler Handler
-	prio    chan []byte
-	normal  chan []byte
-	done    chan struct{}
-	once    sync.Once
+	ws           *websocket.Conn
+	outbound     *seal.Stream
+	onExclusions func(frame.Header)
+	handler      Handler
+	prio         chan []byte
+	normal       chan []byte
+	done         chan struct{}
+	once         sync.Once
 
 	mu       sync.Mutex
 	requests map[int64]*Request // HKr's ids
@@ -39,9 +44,9 @@ type Session struct {
 	tcps     map[int64]*tcpConn
 }
 
-func newSession(ws *websocket.Conn, h Handler) *Session {
+func newSession(ws *websocket.Conn, h Handler, outbound *seal.Stream) *Session {
 	return &Session{
-		ws: ws, handler: h,
+		ws: ws, handler: h, outbound: outbound,
 		prio: make(chan []byte, 16), normal: make(chan []byte, 64),
 		done:     make(chan struct{}),
 		requests: map[int64]*Request{}, https: map[int64]*httpCall{}, tcps: map[int64]*tcpConn{},
@@ -98,7 +103,7 @@ func (s *Session) writer(ctx context.Context) error {
 				return ctx.Err()
 			}
 		}
-		if err := s.ws.Write(ctx, websocket.MessageBinary, b); err != nil {
+		if err := s.ws.Write(ctx, websocket.MessageBinary, s.outbound.Seal(b)); err != nil {
 			return err
 		}
 	}
@@ -110,6 +115,10 @@ func (s *Session) dispatch(ctx context.Context, h frame.Header, body []byte) {
 	case "ping":
 		_ = s.send(s.prio, frame.Header{"t": "pong", "id": id}, nil)
 	case "pong":
+	case "exclusions":
+		if s.onExclusions != nil {
+			s.onExclusions(h)
+		}
 	case "req":
 		r := newRequest(s, id, h, body)
 		s.mu.Lock()

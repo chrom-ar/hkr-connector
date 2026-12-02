@@ -5,11 +5,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 )
+
+var update = flag.Bool("update", false, "write each vector's .bin from frames.json")
 
 type vector struct {
 	Name    string         `json:"name"`
@@ -34,11 +37,14 @@ func TestGoldenVectors(t *testing.T) {
 	}
 	for _, v := range vectors {
 		t.Run(v.Name, func(t *testing.T) {
+			body, _ := hex.DecodeString(v.BodyHex)
+			if *update {
+				writeVector(t, v, body)
+			}
 			want, err := os.ReadFile(filepath.Join("testdata", v.File))
 			if err != nil {
 				t.Fatal(err)
 			}
-			body, _ := hex.DecodeString(v.BodyHex)
 
 			got, err := Encode(v.Header, body)
 			if err != nil {
@@ -94,6 +100,32 @@ func TestMalformed(t *testing.T) {
 	} {
 		if _, _, err := Decode(b); !errors.Is(err, ErrMalformed) {
 			t.Fatalf("%q: want ErrMalformed, got %v", b[:min(len(b), 8)], err)
+		}
+	}
+}
+
+func writeVector(t *testing.T, v vector, body []byte) {
+	t.Helper()
+	b, err := Encode(v.Header, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("testdata", v.File), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStrings(t *testing.T) {
+	h := Header{"list": []any{"a", "b"}, "empty": []any{}, "mixed": []any{"a", 1.0}}
+	if got, ok := Strings(h, "list"); !ok || !reflect.DeepEqual(got, []string{"a", "b"}) {
+		t.Fatalf("list %v %v", got, ok)
+	}
+	if got, ok := Strings(h, "empty"); !ok || len(got) != 0 {
+		t.Fatalf("empty %v %v", got, ok)
+	}
+	for _, key := range []string{"mixed", "absent"} {
+		if _, ok := Strings(h, key); ok {
+			t.Fatalf("%s read as a list", key)
 		}
 	}
 }

@@ -1,0 +1,110 @@
+// Package tally counts what the toolbox's fence logged, per key, between
+// two reports to HKr. It holds at most a fixed number of keys; past the cap,
+// it still counts, in one overflow. Items that could not be sent are kept
+// for the next report, under the same cap, so nothing goes unreported.
+package tally
+
+import (
+	"sync"
+	"time"
+)
+
+// PageSize keeps a report frame's header, where its items travel, under
+// frame.MaxHeader (64 KiB): an item encodes to about 200 bytes.
+const PageSize = 250
+
+// Pages splits items into frames' worth.
+func Pages(items []map[string]any) [][]map[string]any {
+	var pages [][]map[string]any
+	for len(items) > 0 {
+		n := min(len(items), PageSize)
+		pages = append(pages, items[:n])
+		items = items[n:]
+	}
+	return pages
+}
+
+// Count is how often, and between when, something was seen.
+type Count struct {
+	N           int
+	First, Last time.Time
+}
+
+func (c *Count) bump(at time.Time) {
+	if c.N == 0 || at.Before(c.First) {
+		c.First = at
+	}
+	if at.After(c.Last) {
+		c.Last = at
+	}
+	c.N++
+}
+
+// Stamps are the count's times as HKr reads them.
+func (c Count) Stamps() (first, last string) {
+	return c.First.UTC().Format(time.RFC3339Nano), c.Last.UTC().Format(time.RFC3339Nano)
+}
+
+// Entry is one key's count, with the first value added under it.
+type Entry[K comparable, V any] struct {
+	Key    K
+	Sample V
+	Count
+}
+
+type Tally[K comparable, V any] struct {
+	max int
+
+	mu       sync.Mutex
+	seen     map[K]*Entry[K, V]
+	order    []K
+	overflow Count
+	queued   []map[string]any
+}
+
+func New[K comparable, V any](max int) *Tally[K, V] {
+	return &Tally[K, V]{max: max, seen: map[K]*Entry[K, V]{}}
+}
+
+func (t *Tally[K, V]) Add(k K, sample V, at time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.seen[k]
+	if e == nil {
+		if len(t.seen) >= t.max {
+			t.overflow.bump(at)
+			return
+		}
+		e = &Entry[K, V]{Key: k, Sample: sample}
+		t.seen[k] = e
+		t.order = append(t.order, k)
+	}
+	e.bump(at)
+}
+
+// Flush returns the requeued items, then each key's count in the order first
+// seen, then the overflow, and starts over.
+func (t *Tally[K, V]) Flush() (queued []map[string]any, entries []Entry[K, V], overflow Count) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, k := range t.order {
+		entries = append(entries, *t.seen[k])
+	}
+	queued, overflow = t.queued, t.overflow
+	t.seen, t.order, t.overflow, t.queued = map[K]*Entry[K, V]{}, nil, Count{}, nil
+	return queued, entries, overflow
+}
+
+// Requeue keeps items that could not be sent for the next flush, up to the
+// cap; past it they are counted in the overflow.
+func (t *Tally[K, V]) Requeue(items []map[string]any) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, it := range items {
+		if len(t.queued) >= t.max {
+			t.overflow.bump(time.Now())
+			continue
+		}
+		t.queued = append(t.queued, it)
+	}
+}

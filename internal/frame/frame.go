@@ -81,6 +81,24 @@ func Int(h Header, key string) int64 {
 	return 0
 }
 
+// Strings reads a header field holding a list of strings; ok is false when
+// it is absent or holds anything else.
+func Strings(h Header, key string) (list []string, ok bool) {
+	raw, ok := h[key].([]any)
+	if !ok {
+		return nil, false
+	}
+	list = make([]string, 0, len(raw))
+	for _, v := range raw {
+		s, isString := v.(string)
+		if !isString {
+			return nil, false
+		}
+		list = append(list, s)
+	}
+	return list, true
+}
+
 // String reads a string header field; "" when absent.
 func String(h Header, key string) string {
 	s, _ := h[key].(string)

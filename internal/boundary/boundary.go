@@ -126,13 +126,32 @@ func (b Boundary) Excludes(addr netip.Addr) bool {
 	return false
 }
 
-// Report is the `boundary` frame HKr stores as the consent record.
-func (b Boundary) Report() map[string]any {
+// Report is the `boundary` frame HKr stores as the consent record: each
+// exclusion with the hosts resolved inside it.
+func (b Boundary) Report(hosts []ExcludedHost) map[string]any {
+	excluded := make([]any, 0, len(b.Excluded))
+	for _, e := range b.Excluded {
+		inside := []any{}
+		for _, h := range hosts {
+			if e.Contains(h.IP) {
+				inside = append(inside, hostReport(h))
+			}
+		}
+		excluded = append(excluded, map[string]any{"prefix": e.String(), "hosts": inside})
+	}
 	return map[string]any{
 		"segments":   strings(b.Segments),
-		"excluded":   strings(b.Excluded),
+		"excluded":   excluded,
 		"interfaces": append([]string{}, b.Interfaces...),
 	}
+}
+
+func hostReport(h ExcludedHost) map[string]any {
+	r := map[string]any{"ip": h.IP.String(), "mac": h.MAC.String()}
+	if h.Shared {
+		r["shared"] = true
+	}
+	return r
 }
 
 func strings(ps []netip.Prefix) []string {

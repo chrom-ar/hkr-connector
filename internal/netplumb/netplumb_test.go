@@ -3,6 +3,7 @@ package netplumb
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
@@ -57,7 +58,7 @@ func TestRulesetFencesTheBoundary(t *testing.T) {
 		Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("fd12::/64")},
 		Excluded: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/32")},
 	}
-	rules := Ruleset(b, "eth0")
+	rules := Ruleset(b, "eth0", nil)
 
 	for _, want := range []string{
 		"table inet hkr",
@@ -73,7 +74,7 @@ func TestRulesetFencesTheBoundary(t *testing.T) {
 		`log prefix "hkr-drop " group 77 drop`,
 		"table netdev hkr_l2",
 		`type filter hook egress device "eth0" priority 0; policy drop;`,
-		"@ll,96,16 { 0x0806, 0x88cc } counter accept",
+		"@ll,96,16 { 0x0806, 0x88cc } counter log group 79 accept",
 		`@ll,96,16 0x0800 @ll,240,32 { 0x0a000009-0x0a000009 } log prefix "hkr-l2 " group 77 drop`,
 		"@ll,96,16 0x0800 @ll,240,32 { 0x0a000000-0x0a0000ff, 0xe0000000-0xe00000ff",
 		`log prefix "hkr-l2 " group 77 drop`,
@@ -90,7 +91,7 @@ func TestRulesetFencesTheBoundary(t *testing.T) {
 
 func TestRulesetWithNoIPv6SegmentStillParsesAsEmptySets(t *testing.T) {
 	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
-	rules := Ruleset(b, "eth0")
+	rules := Ruleset(b, "eth0", nil)
 	if strings.Contains(rules, "elements = {  }") || strings.Contains(rules, "elements = { }") {
 		t.Fatalf("an empty element list nft refuses:\n%s", rules)
 	}
@@ -98,7 +99,7 @@ func TestRulesetWithNoIPv6SegmentStillParsesAsEmptySets(t *testing.T) {
 
 func TestTheLinkCarriesOnlyTheConnectorsPorts(t *testing.T) {
 	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
-	rules := Ruleset(b, "eth0")
+	rules := Ruleset(b, "eth0", nil)
 	for _, want := range []string{
 		`oifname "eth1" ip daddr 100.127.255.1 tcp dport { 8787, 8788 } accept`,
 		`oifname "eth1" log prefix "hkr-drop " group 77 drop`,
@@ -129,5 +130,105 @@ func TestTheHostAcceptsOnlyTheListenersFromTheLink(t *testing.T) {
 		if !strings.Contains(rules, want) {
 			t.Fatalf("host ruleset lacks %q:\n%s", want, rules)
 		}
+	}
+}
+
+func mac(s string) net.HardwareAddr {
+	m, err := net.ParseMAC(s)
+	if err != nil {
+		panic(err)
+	}
+	return m
+}
+
+func TestExcludedHostsAreRefusedByHardwareAddress(t *testing.T) {
+	b := boundary.Boundary{
+		Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("fd12::/64")},
+		Excluded: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/32"), netip.MustParsePrefix("fd12::9/128")},
+	}
+	rules := Ruleset(b, "eth0", []net.HardwareAddr{mac("aa:bb:cc:dd:ee:09"), mac("aa:bb:cc:dd:ee:0a")})
+
+	for _, want := range []string{
+		"set excluded_mac {\n\t\ttype ether_addr;\n\t\telements = { aa:bb:cc:dd:ee:09, aa:bb:cc:dd:ee:0a }",
+		`ether daddr @excluded_mac log prefix "hkr-l2 " group 77 drop`,
+		`ether saddr @excluded_mac log prefix "hkr-l2 " group 77 drop`,
+		`@ll,96,16 0x0806 @ll,224,32 { 0x0a000009-0x0a000009 } log prefix "hkr-l2 " group 77 drop`,
+		`@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 136 @ll,496,128 { 0xfd120000000000000000000000000009-0xfd120000000000000000000000000009 } log prefix "hkr-l2 " group 77 drop`,
+		`type filter hook ingress device "eth0" priority 0; policy accept;`,
+		"@ll,96,16 0x0806 @ll,224,32 { 0x0a000009-0x0a000009 } limit rate 20/second log group 78",
+		"@ll,96,16 0x0800 @ll,208,32 { 0x0a000009-0x0a000009 } limit rate 20/second log group 78",
+		"@ll,96,16 0x86dd @ll,176,128 { 0xfd120000000000000000000000000009-0xfd120000000000000000000000000009 } limit rate 20/second log group 78",
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("ruleset lacks %q:\n%s", want, rules)
+		}
+	}
+	// Refused before ARP and link-local are let through.
+	if strings.Index(rules, "ether daddr @excluded_mac") > strings.Index(rules, "{ 0x0806, 0x88cc } counter log group 79 accept") {
+		t.Fatal("the hardware address is checked after ARP is accepted")
+	}
+}
+
+func TestNoExclusionsMeansNoWatchAndAnEmptyMACSet(t *testing.T) {
+	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
+	rules := Ruleset(b, "eth0", nil)
+
+	if !strings.Contains(rules, "set excluded_mac {\n\t\ttype ether_addr;\n\t}") {
+		t.Fatalf("no empty MAC set:\n%s", rules)
+	}
+	if strings.Contains(rules, "group 78") {
+		t.Fatalf("a watch for excluded hosts with none excluded:\n%s", rules)
+	}
+}
+
+func TestDroppedMACsUpdateReplacesTheSet(t *testing.T) {
+	got := DroppedMACsUpdate([]net.HardwareAddr{mac("aa:bb:cc:dd:ee:09")})
+	want := "flush set netdev hkr_l2 excluded_mac\nadd element netdev hkr_l2 excluded_mac { aa:bb:cc:dd:ee:09 }\n"
+	if got != want {
+		t.Fatalf("got %q", got)
+	}
+	if got := DroppedMACsUpdate(nil); got != "flush set netdev hkr_l2 excluded_mac\n" {
+		t.Fatalf("empty: %q", got)
+	}
+}
+
+func TestReplacementDeletesThenInstallsInOneTransaction(t *testing.T) {
+	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
+	got := Replacement(b, "eth0", nil)
+	want := "table inet hkr {}\ndelete table inet hkr\ntable netdev hkr_l2 {}\ndelete table netdev hkr_l2\n" + Ruleset(b, "eth0", nil)
+	if got != want {
+		t.Fatalf("got:\n%s", got)
+	}
+}
+
+func TestDamageControlComesFirstAndIsSampled(t *testing.T) {
+	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
+	rules := Ruleset(b, "eth0", nil)
+	for _, want := range []string{
+		"chain health {\n\t}",
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x12 == 0x02 limit rate 200/second log group 80",
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 1 @ll,272,8 8 limit rate 200/second log group 80",
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x12 == 0x12 limit rate 200/second log group 80",
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("ruleset lacks %q:\n%s", want, rules)
+		}
+	}
+	egress := rules[strings.Index(rules, "chain egress"):]
+	if strings.Index(egress, "jump health") > strings.Index(egress, "ether daddr") {
+		t.Fatal("damage control is not the first thing egress does")
+	}
+}
+
+func TestHealthUpdateHaltsAndPaces(t *testing.T) {
+	got := HealthUpdate(
+		[]netip.Addr{netip.MustParseAddr("10.77.0.51")},
+		[]netip.Addr{netip.MustParseAddr("10.77.0.50"), netip.MustParseAddr("fd12::50")}, 50)
+	want := "flush chain netdev hkr_l2 health\n" +
+		"add rule netdev hkr_l2 health @ll,96,16 0x0800 @ll,240,32 0x0a4d0033 log prefix \"hkr-halted \" group 77 drop\n" +
+		"add rule netdev hkr_l2 health @ll,96,16 0x0800 @ll,240,32 0x0a4d0032 limit rate over 50/second drop\n" +
+		"add rule netdev hkr_l2 health @ll,96,16 0x86dd @ll,304,128 0xfd120000000000000000000000000050 limit rate over 50/second drop\n"
+	if got != want {
+		t.Fatalf("got:\n%s", got)
 	}
 }

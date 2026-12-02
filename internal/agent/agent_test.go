@@ -163,3 +163,28 @@ func TestRefusesAContainerItDidNotStart(t *testing.T) {
 	}
 	_ = rt
 }
+
+func TestCopyOutStopsBeforePassingTheCap(t *testing.T) {
+	var sent int
+	send := func(b []byte) error { sent += len(b); return nil }
+
+	err := streamCapped(io.LimitReader(zeros{}, 1<<20+1), 1<<20, send)
+	if !errors.Is(err, ErrCopyOutTooLarge) || err.Error() != "copy_out_too_large" {
+		t.Fatalf("err %v", err)
+	}
+	if sent > 1<<20 {
+		t.Fatalf("sent %d bytes past a %d cap", sent, 1<<20)
+	}
+
+	sent = 0
+	if err := streamCapped(io.LimitReader(zeros{}, 1<<20), 1<<20, send); err != nil || sent != 1<<20 {
+		t.Fatalf("exactly the cap: %v, sent %d", err, sent)
+	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}

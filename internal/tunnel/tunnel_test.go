@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/chrom-ar/hkr-connector/internal/frame"
 	"github.com/chrom-ar/hkr-connector/internal/identity"
+	"github.com/chrom-ar/hkr-connector/internal/seal"
 )
 
 // fakeHKr is the other end: it runs HKr's half of the handshake and lets a
@@ -27,13 +29,19 @@ type fakeHKr struct {
 	t       *testing.T
 	key     ed25519.PrivateKey
 	srv     *httptest.Server
-	ready   chan *websocket.Conn
+	ready   chan *peer
 	clients ed25519.PublicKey
+}
+
+// peer is HKr's end of one connection, sealing and opening like HKr does.
+type peer struct {
+	*websocket.Conn
+	outbound, inbound *seal.Stream
 }
 
 func newFakeHKr(t *testing.T, clientPub ed25519.PublicKey) *fakeHKr {
 	_, key, _ := ed25519.GenerateKey(nil)
-	f := &fakeHKr{t: t, key: key, ready: make(chan *websocket.Conn, 4), clients: clientPub}
+	f := &fakeHKr{t: t, key: key, ready: make(chan *peer, 4), clients: clientPub}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -46,37 +54,73 @@ func (f *fakeHKr) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	c.SetReadLimit(2 << 20)
 	ctx := context.Background()
-	h, _ := f.read(ctx, c)
-	cn := frame.String(h, "client_nonce")
-	sn := identity.Nonce()
-	sig := ed25519.Sign(f.key, []byte("hkr-connector/v1|server|c1|"+cn+"|"+sn))
-	f.write(ctx, c, frame.Header{"t": "challenge", "server_nonce": sn, "server_sig": b64(sig)}, nil)
-	h, _ = f.read(ctx, c)
+	p := &peer{Conn: c}
+	h, _ := f.read(ctx, p)
+	eph, _ := identity.NewEphemeral()
+	tr := identity.Transcript{
+		ConnectorID: "c1",
+		ClientNonce: frame.String(h, "client_nonce"),
+		ServerNonce: identity.Nonce(),
+		ClientEph:   frame.String(h, "client_eph"),
+		ServerEph:   identity.EncodeEphemeral(eph.PublicKey()),
+	}
+	sig := ed25519.Sign(f.key, tr.Message("server"))
+	f.write(ctx, p, frame.Header{"t": "challenge", "server_nonce": tr.ServerNonce, "server_eph": tr.ServerEph, "server_sig": b64(sig)}, nil)
+	h, _ = f.read(ctx, p)
 	raw, _ := unb64(frame.String(h, "client_sig"))
-	if !ed25519.Verify(f.clients, []byte("hkr-connector/v1|client|c1|"+cn+"|"+sn), raw) {
+	if !ed25519.Verify(f.clients, tr.Message("client"), raw) {
 		c.Close(4001, "auth")
 		return
 	}
-	f.write(ctx, c, frame.Header{"t": "ready", "heartbeat_s": 15}, nil)
-	f.ready <- c
+	keys, err := tr.Keys(eph, tr.ClientEph)
+	if err != nil {
+		c.Close(4001, "auth")
+		return
+	}
+	p.outbound, p.inbound = seal.NewStream(keys.ServerToClient), seal.NewStream(keys.ClientToServer)
+	f.write(ctx, p, frame.Header{"t": "ready", "heartbeat_s": 15, "lan_exclusions": []any{"10.0.0.9/32"}}, nil)
+	f.ready <- p
 	<-r.Context().Done()
 }
 
-func (f *fakeHKr) read(ctx context.Context, c *websocket.Conn) (frame.Header, []byte) {
-	_, b, err := c.Read(ctx)
+// read reports a frame that fails its tag or does not decode; a closed
+// socket is just nil.
+func (f *fakeHKr) read(ctx context.Context, p *peer) (frame.Header, []byte) {
+	_, msg, err := p.Read(ctx)
 	if err != nil {
 		return nil, nil
 	}
-	h, body, err := frame.Decode(b)
+	h, body, err := p.open(msg)
 	if err != nil {
 		f.t.Errorf("bad frame: %v", err)
 	}
 	return h, body
 }
 
-func (f *fakeHKr) write(ctx context.Context, c *websocket.Conn, h frame.Header, body []byte) {
+func (p *peer) read(ctx context.Context) (frame.Header, []byte, error) {
+	_, msg, err := p.Read(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p.open(msg)
+}
+
+func (p *peer) open(msg []byte) (frame.Header, []byte, error) {
+	if p.inbound != nil {
+		var err error
+		if msg, err = p.inbound.Open(msg); err != nil {
+			return nil, nil, err
+		}
+	}
+	return frame.Decode(msg)
+}
+
+func (f *fakeHKr) write(ctx context.Context, p *peer, h frame.Header, body []byte) {
 	b, _ := frame.Encode(h, body)
-	_ = c.Write(ctx, websocket.MessageBinary, b)
+	if p.outbound != nil {
+		b = p.outbound.Seal(b)
+	}
+	_ = p.Write(ctx, websocket.MessageBinary, b)
 }
 
 func (f *fakeHKr) url() string { return "ws" + strings.TrimPrefix(f.srv.URL, "http") }
@@ -218,12 +262,11 @@ func TestStreamStopsAtTheWindow(t *testing.T) {
 	got := 0
 	for {
 		rctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-		_, b, err := ws.Read(rctx)
+		h, body, err := ws.read(rctx)
 		cancel()
 		if err != nil {
 			break
 		}
-		h, body, _ := frame.Decode(b)
 		if frame.String(h, "t") == "chunk" {
 			got += len(body)
 		}
@@ -420,5 +463,82 @@ func TestASlowReaderDoesNotStallTheSocket(t *testing.T) {
 		if frame.String(h, "t") == "pong" && frame.Int(h, "id") == 77 {
 			return
 		}
+	}
+}
+
+func TestClosesWithBadMACOnATamperedFrame(t *testing.T) {
+	c, f := client(t, "")
+	run(t, c)
+	ws := <-f.ready
+	ctx := context.Background()
+
+	b, _ := frame.Encode(frame.Header{"t": "ping", "id": 1}, nil)
+	msg := ws.outbound.Seal(b)
+	msg[len(msg)-1] ^= 1
+	_ = ws.Write(ctx, websocket.MessageBinary, msg)
+
+	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, _, err := ws.Read(rctx)
+	if got := websocket.CloseStatus(err); got != closeBadMAC {
+		t.Fatalf("closed with %d (%v), want %d", got, err, closeBadMAC)
+	}
+}
+
+func TestRefusesALowOrderEphemeralKey(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(nil)
+	_, serverKey, _ := ed25519.GenerateKey(nil)
+	authed := make(chan bool, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		p := &peer{Conn: ws}
+		h, _, _ := p.read(r.Context())
+		tr := identity.Transcript{
+			ConnectorID: "c1",
+			ClientNonce: frame.String(h, "client_nonce"),
+			ServerNonce: identity.Nonce(),
+			ClientEph:   frame.String(h, "client_eph"),
+			ServerEph:   b64(make([]byte, 32)),
+		}
+		b, _ := frame.Encode(frame.Header{"t": "challenge", "server_nonce": tr.ServerNonce, "server_eph": tr.ServerEph,
+			"server_sig": b64(ed25519.Sign(serverKey, tr.Message("server")))}, nil)
+		_ = ws.Write(r.Context(), websocket.MessageBinary, b)
+		h, _, err = p.read(r.Context())
+		authed <- err == nil && frame.String(h, "t") == "auth"
+	}))
+	t.Cleanup(srv.Close)
+	c := &Client{
+		State: identity.State{ConnectorID: "c1", ServerPublicKey: serverKey.Public().(ed25519.PublicKey),
+			SocketURL: "ws" + strings.TrimPrefix(srv.URL, "http")},
+		Key: priv, Handler: echoHandler{}, Version: "test",
+	}
+	run(t, c)
+
+	if <-authed {
+		t.Fatal("the connector authenticated after a low-order ephemeral key")
+	}
+}
+
+func TestPassesOnExclusionsFromReadyAndFromEdits(t *testing.T) {
+	c, f := client(t, "")
+	got := make(chan []string, 4)
+	c.OnExclusions = func(list []string) { got <- list }
+	run(t, c)
+	ws := <-f.ready
+
+	if list := <-got; !reflect.DeepEqual(list, []string{"10.0.0.9/32"}) {
+		t.Fatalf("from ready: %v", list)
+	}
+	f.write(context.Background(), ws, frame.Header{"t": "exclusions", "lan_exclusions": []any{"10.0.0.9/32", "10.0.5.0/24"}}, nil)
+	select {
+	case list := <-got:
+		if !reflect.DeepEqual(list, []string{"10.0.0.9/32", "10.0.5.0/24"}) {
+			t.Fatalf("from an edit: %v", list)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("an edit never reached OnExclusions")
 	}
 }

@@ -10,6 +10,6 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/identity"
 )
 
-func run(context.Context, identity.State, ed25519.PrivateKey) error {
+func run(context.Context, string, identity.State, ed25519.PrivateKey) error {
 	return errors.New("the connector runs on Linux only")
 }

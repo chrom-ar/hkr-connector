@@ -1,6 +1,7 @@
 package boundary
 
 import (
+	"net"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -73,11 +74,69 @@ func TestLinkNetIsNeverInTheBoundary(t *testing.T) {
 
 func TestReportIsWhatHKrStores(t *testing.T) {
 	b := Discover(ifaces(), []netip.Prefix{p("10.0.0.9/32")})
-	r := b.Report()
+	r := b.Report([]ExcludedHost{{Neighbour: Neighbour{netip.MustParseAddr("10.0.0.9"), mac("aa:bb:cc:dd:ee:09")}}})
 
+	wantExcluded := []any{map[string]any{"prefix": "10.0.0.9/32", "hosts": []any{
+		map[string]any{"ip": "10.0.0.9", "mac": "aa:bb:cc:dd:ee:09"},
+	}}}
 	if !reflect.DeepEqual(r["segments"], []string{"10.0.0.0/24", "192.168.7.0/24", "fd12:3456::/64"}) ||
-		!reflect.DeepEqual(r["excluded"], []string{"10.0.0.9/32"}) ||
+		!reflect.DeepEqual(r["excluded"], wantExcluded) ||
 		!reflect.DeepEqual(r["interfaces"], []string{"eth0", "eth1"}) {
 		t.Fatalf("report %v", r)
+	}
+}
+
+func mac(s string) net.HardwareAddr {
+	m, err := net.ParseMAC(s)
+	if err != nil {
+		panic(err)
+	}
+	return m
+}
+
+func n(ip, hw string) Neighbour { return Neighbour{netip.MustParseAddr(ip), mac(hw)} }
+
+func TestExcludedHostsAreOnlyThoseInsideAnExclusion(t *testing.T) {
+	b := Discover(ifaces(), []netip.Prefix{p("10.0.0.8/29")})
+	seen := []Neighbour{
+		n("10.0.0.20", "aa:00:00:00:00:20"),
+		n("10.0.0.9", "aa:00:00:00:00:09"),
+		n("10.0.0.9", "aa:00:00:00:00:09"),
+		n("10.0.0.10", "aa:00:00:00:00:10"),
+	}
+
+	got := b.ExcludedHosts(seen, netip.Addr{})
+	want := []ExcludedHost{
+		{Neighbour: n("10.0.0.9", "aa:00:00:00:00:09")},
+		{Neighbour: n("10.0.0.10", "aa:00:00:00:00:10")},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+// A router answering for an excluded address (proxy ARP) must not be cut
+// off at L2: everything routed through it is in scope.
+func TestAMACSharedWithScopeOrTheGatewayIsNotDropped(t *testing.T) {
+	b := Discover(ifaces(), []netip.Prefix{p("10.0.0.8/29")})
+	seen := []Neighbour{
+		n("10.0.0.1", "aa:00:00:00:00:01"),
+		n("10.0.0.9", "aa:00:00:00:00:01"),
+		n("10.0.0.10", "aa:00:00:00:00:10"),
+		n("10.0.0.20", "aa:00:00:00:00:11"),
+		n("10.0.0.11", "aa:00:00:00:00:11"),
+		n("10.0.0.12", "aa:00:00:00:00:12"),
+	}
+
+	hosts := b.ExcludedHosts(seen, netip.MustParseAddr("10.0.0.12"))
+	shared := map[string]bool{}
+	for _, h := range hosts {
+		shared[h.IP.String()] = h.Shared
+	}
+	if !reflect.DeepEqual(shared, map[string]bool{"10.0.0.9": true, "10.0.0.10": false, "10.0.0.11": true, "10.0.0.12": true}) {
+		t.Fatalf("shared %v", shared)
+	}
+	if got := DroppedMACs(hosts); !reflect.DeepEqual(got, []net.HardwareAddr{mac("aa:00:00:00:00:10")}) {
+		t.Fatalf("dropped %v", got)
 	}
 }

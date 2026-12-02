@@ -1,6 +1,6 @@
 // Package tunnel is the connector's one connection to HKr: a WebSocket on
 // 443 that it dials out and keeps, authenticated by the Ed25519 handshake in
-// package identity, carrying HKr's requests in and the run's traffic out.
+// package identity and a MAC on every frame after it (package seal), carrying HKr's requests in and the run's traffic out.
 package tunnel
 
 import (
@@ -19,6 +19,7 @@ import (
 
 	"github.com/chrom-ar/hkr-connector/internal/frame"
 	"github.com/chrom-ar/hkr-connector/internal/identity"
+	"github.com/chrom-ar/hkr-connector/internal/seal"
 )
 
 var (
@@ -26,6 +27,14 @@ var (
 	ErrRevoked = errors.New("connector revoked in HKr")
 	// ErrSuperseded: a newer connector for the network took over (4009).
 	ErrSuperseded = errors.New("another connector took over this network")
+)
+
+// Close codes the connector sends or acts on.
+const (
+	closeBadFrame   websocket.StatusCode = 4002
+	closeRevoked    websocket.StatusCode = 4003
+	closeSuperseded websocket.StatusCode = 4009
+	closeBadMAC     websocket.StatusCode = 4010
 )
 
 // silence is how long a socket may stay quiet before it counts as dead;
@@ -47,6 +56,9 @@ type Client struct {
 	HTTPClient *http.Client
 	// OnReady runs each time a session is up, e.g. to report the boundary.
 	OnReady func(*Session)
+	// OnExclusions gets the network's exclusions from HKr: on every connect,
+	// before OnReady, and whenever they are edited.
+	OnExclusions func(lanExclusions []string)
 
 	mu      sync.Mutex
 	session *Session
@@ -104,13 +116,21 @@ func (c *Client) once(ctx context.Context) (up bool, err error) {
 		return false, err
 	}
 	defer ws.CloseNow()
-	ws.SetReadLimit(frame.MaxFrame + 4)
+	ws.SetReadLimit(frame.MaxFrame + 4 + seal.TagSize)
 
-	if err := c.handshake(ctx, ws); err != nil {
+	keys, err := c.handshake(ctx, ws)
+	if err != nil {
 		return false, closeError(err)
 	}
+	inbound := seal.NewStream(keys.ServerToClient)
+	ready, err := expectReady(ctx, ws, inbound)
+	if err != nil {
+		return false, closeError(err)
+	}
+	c.exclusions(ready)
 
-	s := newSession(ws, c.Handler)
+	s := newSession(ws, c.Handler, seal.NewStream(keys.ClientToServer))
+	s.onExclusions = c.exclusions
 	c.mu.Lock()
 	c.session = s
 	c.mu.Unlock()
@@ -132,7 +152,7 @@ func (c *Client) once(ctx context.Context) (up bool, err error) {
 
 	for {
 		rctx, rcancel := context.WithTimeout(sctx, silence)
-		_, b, err := ws.Read(rctx)
+		_, msg, err := ws.Read(rctx)
 		rcancel()
 		if err != nil {
 			select {
@@ -144,51 +164,111 @@ func (c *Client) once(ctx context.Context) (up bool, err error) {
 			}
 			return true, closeError(err)
 		}
-		h, body, err := frame.Decode(b)
+		h, body, err := open(inbound, msg)
 		if err != nil {
-			return true, err
+			return true, refuse(ws, err)
 		}
 		s.dispatch(sctx, h, body)
 	}
 }
 
-func (c *Client) handshake(ctx context.Context, ws *websocket.Conn) error {
+// handshake proves both identities and agrees on the session keys; the
+// sealed `ready` that follows is checked by expectReady.
+func (c *Client) handshake(ctx context.Context, ws *websocket.Conn) (identity.SessionKeys, error) {
 	hctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	clientNonce := identity.Nonce()
-	if err := write(hctx, ws, frame.Header{
-		"t": "hello", "connector_id": c.State.ConnectorID, "client_nonce": clientNonce, "version": c.Version,
-	}); err != nil {
-		return err
-	}
-	h, err := read(hctx, ws)
+	eph, err := identity.NewEphemeral()
 	if err != nil {
-		return err
+		return identity.SessionKeys{}, err
 	}
-	serverNonce := frame.String(h, "server_nonce")
+	t := identity.Transcript{
+		ConnectorID: c.State.ConnectorID,
+		ClientNonce: identity.Nonce(),
+		ClientEph:   identity.EncodeEphemeral(eph.PublicKey()),
+	}
+	if err := writePlain(hctx, ws, frame.Header{
+		"t": "hello", "connector_id": t.ConnectorID, "client_nonce": t.ClientNonce,
+		"client_eph": t.ClientEph, "version": c.Version, "proto": protocolVersion,
+	}); err != nil {
+		return identity.SessionKeys{}, err
+	}
+	h, err := readPlain(hctx, ws)
+	if err != nil {
+		return identity.SessionKeys{}, err
+	}
 	if frame.String(h, "t") != "challenge" {
-		return fmt.Errorf("handshake: expected a challenge, got %q", frame.String(h, "t"))
+		return identity.SessionKeys{}, fmt.Errorf("handshake: expected a challenge, got %q", frame.String(h, "t"))
 	}
-	if err := identity.VerifyServer(c.State.ServerPublicKey, c.State.ConnectorID, clientNonce, serverNonce, frame.String(h, "server_sig")); err != nil {
-		return err
+	t.ServerNonce = frame.String(h, "server_nonce")
+	t.ServerEph = frame.String(h, "server_eph")
+	if err := identity.VerifyServer(c.State.ServerPublicKey, t, frame.String(h, "server_sig")); err != nil {
+		return identity.SessionKeys{}, err
 	}
-	if err := write(hctx, ws, frame.Header{
-		"t": "auth", "client_sig": identity.SignClient(c.Key, c.State.ConnectorID, clientNonce, serverNonce),
-	}); err != nil {
-		return err
-	}
-	h, err = read(hctx, ws)
+	keys, err := t.Keys(eph, t.ServerEph)
 	if err != nil {
-		return err
+		return identity.SessionKeys{}, err
 	}
-	if frame.String(h, "t") != "ready" {
-		return fmt.Errorf("handshake: expected ready, got %q", frame.String(h, "t"))
+	if err := writePlain(hctx, ws, frame.Header{"t": "auth", "client_sig": identity.SignClient(c.Key, t)}); err != nil {
+		return identity.SessionKeys{}, err
 	}
-	return nil
+	return keys, nil
 }
 
-func write(ctx context.Context, ws *websocket.Conn, h frame.Header) error {
+// protocolVersion is the wire protocol this connector speaks; HKr refuses
+// any other.
+const protocolVersion = 2
+
+func expectReady(ctx context.Context, ws *websocket.Conn, inbound *seal.Stream) (frame.Header, error) {
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, msg, err := ws.Read(rctx)
+	if err != nil {
+		return nil, err
+	}
+	h, _, err := open(inbound, msg)
+	if err != nil {
+		return nil, refuse(ws, err)
+	}
+	if frame.String(h, "t") != "ready" {
+		return nil, fmt.Errorf("handshake: expected ready, got %q", frame.String(h, "t"))
+	}
+	return h, nil
+}
+
+// exclusions passes on the `lan_exclusions` a `ready` or `exclusions` frame
+// carries.
+func (c *Client) exclusions(h frame.Header) {
+	list, ok := frame.Strings(h, "lan_exclusions")
+	if !ok {
+		slog.Warn("HKr sent exclusions that are not a list of strings; keeping the ones in force")
+		return
+	}
+	if c.OnExclusions != nil {
+		c.OnExclusions(list)
+	}
+}
+
+// open checks a message's tag, then decodes the frame inside.
+func open(inbound *seal.Stream, msg []byte) (frame.Header, []byte, error) {
+	b, err := inbound.Open(msg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return frame.Decode(b)
+}
+
+// refuse closes the socket with the code that names what was wrong.
+func refuse(ws *websocket.Conn, err error) error {
+	code := closeBadFrame
+	if errors.Is(err, seal.ErrBadMAC) {
+		code = closeBadMAC
+	}
+	_ = ws.Close(code, err.Error())
+	return err
+}
+
+func writePlain(ctx context.Context, ws *websocket.Conn, h frame.Header) error {
 	b, err := frame.Encode(h, nil)
 	if err != nil {
 		return err
@@ -196,7 +276,7 @@ func write(ctx context.Context, ws *websocket.Conn, h frame.Header) error {
 	return ws.Write(ctx, websocket.MessageBinary, b)
 }
 
-func read(ctx context.Context, ws *websocket.Conn) (frame.Header, error) {
+func readPlain(ctx context.Context, ws *websocket.Conn) (frame.Header, error) {
 	_, b, err := ws.Read(ctx)
 	if err != nil {
 		return nil, err
@@ -207,9 +287,9 @@ func read(ctx context.Context, ws *websocket.Conn) (frame.Header, error) {
 
 func closeError(err error) error {
 	switch websocket.CloseStatus(err) {
-	case 4003:
+	case closeRevoked:
 		return ErrRevoked
-	case 4009:
+	case closeSuperseded:
 		return ErrSuperseded
 	}
 	return err
