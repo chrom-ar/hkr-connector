@@ -64,7 +64,7 @@ func TestRulesetFencesTheBoundary(t *testing.T) {
 		"table inet hkr",
 		"type filter hook output priority 0; policy drop;",
 		`oif "lo" accept`,
-		"ip daddr 100.127.255.1 tcp dport { 8787, 8788 } accept",
+		"ip daddr 100.127.255.1 tcp dport 8787 accept",
 		"elements = { 10.0.0.0/24 }",
 		"elements = { 10.0.0.9/32 }",
 		"elements = { fd12::/64 }",
@@ -101,11 +101,11 @@ func TestTheLinkCarriesOnlyTheConnectorsPorts(t *testing.T) {
 	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
 	rules := Ruleset(b, "eth0", nil)
 	for _, want := range []string{
-		`oifname "eth1" ip daddr 100.127.255.1 tcp dport { 8787, 8788 } accept`,
+		`oifname "eth1" ip daddr 100.127.255.1 tcp dport 8787 accept`,
 		`oifname "eth1" log prefix "hkr-drop " group 77 drop`,
 		`oifname "eth0" ip daddr @boundary4 accept`,
 		`type filter hook egress device "eth1" priority 0; policy drop;`,
-		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,240,32 0x647fff01 @ll,288,16 { 8787, 8788 } accept",
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,240,32 0x647fff01 @ll,288,16 8787 accept",
 	} {
 		if !strings.Contains(rules, want) {
 			t.Fatalf("ruleset lacks %q:\n%s", want, rules)
@@ -120,7 +120,7 @@ func TestTheHostAcceptsOnlyTheListenersFromTheLink(t *testing.T) {
 	rules := HostRuleset()
 	for _, want := range []string{
 		"table inet hkr_host",
-		`iifname "hkr0" tcp dport { 8787, 8788 } accept`,
+		`iifname "hkr0" tcp dport 8787 accept`,
 		`iifname "hkr0" ct state established,related accept`,
 		`iifname "hkr0" drop`,
 		"type filter hook forward priority -10; policy accept;",
@@ -230,5 +230,14 @@ func TestHealthUpdateHaltsAndPaces(t *testing.T) {
 		"add rule netdev hkr_l2 health @ll,96,16 0x86dd @ll,304,128 0xfd120000000000000000000000000050 limit rate over 50/second drop\n"
 	if got != want {
 		t.Fatalf("got:\n%s", got)
+	}
+}
+
+func TestNothingButTheHTTPListenerIsReachable(t *testing.T) {
+	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
+	for name, rules := range map[string]string{"toolbox": Ruleset(b, "eth0", nil), "host": HostRuleset()} {
+		if strings.Contains(rules, "8788") {
+			t.Fatalf("%s rules still open the old CONNECT port:\n%s", name, rules)
+		}
 	}
 }

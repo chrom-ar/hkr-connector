@@ -11,16 +11,20 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	osexec "os/exec"
+	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
 
-	osexec "os/exec"
+	"golang.org/x/sys/unix"
 
 	"github.com/chrom-ar/hkr-connector/internal/agent"
 	"github.com/chrom-ar/hkr-connector/internal/boundary"
 	"github.com/chrom-ar/hkr-connector/internal/frame"
 	"github.com/chrom-ar/hkr-connector/internal/identity"
+	"github.com/chrom-ar/hkr-connector/internal/imagecache"
 	"github.com/chrom-ar/hkr-connector/internal/l2activity"
 	"github.com/chrom-ar/hkr-connector/internal/listener"
 	"github.com/chrom-ar/hkr-connector/internal/netplumb"
@@ -32,11 +36,15 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/violations"
 )
 
-func run(ctx context.Context, dir string, state identity.State, key ed25519.PrivateKey) error {
+func run(ctx context.Context, opts runOptions, state identity.State, key ed25519.PrivateKey) error {
 	if err := netplumb.Ready(); err != nil {
 		return err
 	}
 	engine, err := runtime.Detect()
+	if err != nil {
+		return err
+	}
+	images, err := imagecache.Open(filepath.Join(opts.stateDir, "images"), opts.imageCache)
 	if err != nil {
 		return err
 	}
@@ -67,9 +75,9 @@ func run(ctx context.Context, dir string, state identity.State, key ed25519.Priv
 		return ex.Reason(e)
 	}
 	reporter := newReporter(client, reason, sc.Enforced)
-	a := &agent.Agent{Runtime: engine, Net: fence, ConnectorID: state.ConnectorID}
+	a := &agent.Agent{Runtime: engine, Net: fence, Images: images, ConnectorID: state.ConnectorID}
 	a.OnStarted = func(pid int, runID string) {
-		fence.startListeners(ctx, up, a.RunID)
+		fence.startListeners(ctx, up)
 		reporter.watch(ctx, pid, runID)
 		ex.watch(ctx, pid)
 		dmg.start(ctx, pid, runID)
@@ -85,6 +93,7 @@ func run(ctx context.Context, dir string, state identity.State, key ed25519.Priv
 	client.Handler = handler{agent: a, damage: dmg}
 	client.OnReady = func(s *tunnel.Session) {
 		ex.Report(s)
+		_ = s.Send(hostFrame(engine.Name()), nil)
 		dmg.ReportAll()
 	}
 	client.OnExclusions = func(list []string) {
@@ -93,7 +102,7 @@ func run(ctx context.Context, dir string, state identity.State, key ed25519.Priv
 			return
 		}
 		state.Engagement.LanExclusions = list
-		if err := identity.SaveState(dir, state); err != nil {
+		if err := identity.SaveState(opts.stateDir, state); err != nil {
 			slog.Error("could not save the new exclusions; they hold until the connector restarts", "error", err)
 		}
 		if tightened {
@@ -104,6 +113,14 @@ func run(ctx context.Context, dir string, state identity.State, key ed25519.Priv
 	go reporter.flushLoop(ctx)
 	go ex.loop(ctx)
 	return client.Run(ctx)
+}
+
+// hostFrame is what HKr needs to know of this machine: the toolbox image's
+// platform, and where the toolbox runs.
+func hostFrame(runtimeName string) frame.Header {
+	var u unix.Utsname
+	_ = unix.Uname(&u)
+	return frame.Header{"t": "host", "arch": goruntime.GOARCH, "runtime": runtimeName, "kernel": unix.ByteSliceToString(u.Release[:])}
 }
 
 // discover is the boundary on the host's interfaces as they are now.
@@ -187,13 +204,10 @@ func defaultGateway(ctx context.Context, seg netip.Prefix) netip.Addr {
 	return netip.Addr{}
 }
 
-func (p *plumber) startListeners(ctx context.Context, up func() listener.Upstream, runID func() string) {
+func (p *plumber) startListeners(ctx context.Context, up func() listener.Upstream) {
 	p.once.Do(func() {
 		go retryListen(ctx, "100.127.255.1:8787", func(l net.Listener) error {
 			return (&http.Server{Handler: listener.HTTP(up), ReadHeaderTimeout: 30 * time.Second}).Serve(l)
-		})
-		go retryListen(ctx, "100.127.255.1:8788", func(l net.Listener) error {
-			return listener.Connect(l, up, runID)
 		})
 	})
 }

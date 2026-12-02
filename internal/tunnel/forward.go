@@ -3,16 +3,12 @@ package tunnel
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"sync"
 
 	"github.com/chrom-ar/hkr-connector/internal/frame"
 )
-
-// ErrRefused is HKr not opening that destination.
-var ErrRefused = errors.New("tunnel: HKr refused the destination")
 
 // maxBuffered is how much of a forwarded answer may wait unread; past it
 // the call fails rather than hold memory or the socket.
@@ -21,15 +17,32 @@ const maxBuffered = 16 << 20
 // httpCall is one request the connector forwards for the run inside
 // (`http_req`), answered by an `http_res` head and `http_chunk` frames. Its
 // body is buffered, never written from the socket's reader, so a slow
-// reader cannot stall the heartbeat.
+// reader cannot stall the heartbeat. A streamed request's own body goes up
+// in `http_body` frames, within the window HKr grants.
 type httpCall struct {
 	head chan *http.Response
 	body *buffer
 	once sync.Once
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	credit   int
+	answered bool
+}
+
+func newHTTPCall() *httpCall {
+	c := &httpCall{head: make(chan *http.Response, 1), body: newBuffer(), credit: Window}
+	c.cond = sync.NewCond(&c.mu)
+	return c
 }
 
 func (c *httpCall) receive(h frame.Header, body []byte) {
 	switch frame.String(h, "t") {
+	case "http_window":
+		c.mu.Lock()
+		c.credit += int(frame.Int(h, "bytes"))
+		c.mu.Unlock()
+		c.cond.Broadcast()
 	case "http_res":
 		header := http.Header{}
 		if pairs, ok := h["headers"].([]any); ok {
@@ -45,6 +58,10 @@ func (c *httpCall) receive(h frame.Header, body []byte) {
 			StatusCode: int(frame.Int(h, "status")), Header: header, Body: c.body,
 			Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
 		}
+		c.mu.Lock()
+		c.answered = true
+		c.mu.Unlock()
+		c.cond.Broadcast()
 		c.once.Do(func() { c.head <- resp })
 	case "http_chunk":
 		c.body.push(body, h["eof"] == true)
@@ -52,8 +69,28 @@ func (c *httpCall) receive(h frame.Header, body []byte) {
 }
 
 func (c *httpCall) fail(err error) {
+	c.mu.Lock()
+	c.answered = true
+	c.mu.Unlock()
+	c.cond.Broadcast()
 	c.once.Do(func() { close(c.head) })
 	c.body.fail(err)
+}
+
+// take waits for up to want bytes of window; ok is false once the call was
+// answered or failed, when nothing more should go up.
+func (c *httpCall) take(want int) (n int, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.credit <= 0 && !c.answered {
+		c.cond.Wait()
+	}
+	if c.answered {
+		return 0, false
+	}
+	n = min(want, c.credit)
+	c.credit -= n
+	return n, true
 }
 
 // buffer is an io.ReadCloser fed without blocking, up to maxBuffered.
@@ -124,50 +161,151 @@ func (b *buffer) Close() error {
 	return nil
 }
 
-// HTTP forwards one request up the socket and returns HKr's answer, its
-// body streaming as it arrives.
+// HTTP forwards one request up the socket, its body inline, and returns
+// HKr's answer, its body streaming as it arrives.
 func (s *Session) HTTP(ctx context.Context, method, path string, header http.Header, body []byte) (*http.Response, error) {
-	id := s.ownID()
-	call := &httpCall{head: make(chan *http.Response, 1), body: newBuffer()}
-	s.mu.Lock()
-	s.https[id] = call
-	s.mu.Unlock()
-	go func() {
-		<-ctx.Done()
-		call.fail(ctx.Err())
-	}()
-	cleanup := func() {
-		s.mu.Lock()
-		delete(s.https, id)
-		s.mu.Unlock()
+	id, call := s.newCall()
+	if err := s.Send(httpReq(id, method, path, header, false), body); err != nil {
+		s.forgetCall(id)
+		return nil, err
 	}
+	return s.await(ctx, id, call, nil)
+}
 
+// HTTPStream forwards one request whose body streams up as it is read, in
+// `http_body` frames within HKr's window. An answer before the body ends,
+// or a body that cannot be read, cancels the upload.
+func (s *Session) HTTPStream(ctx context.Context, method, path string, header http.Header, body io.Reader) (*http.Response, error) {
+	id, call := s.newCall()
+	if err := s.Send(httpReq(id, method, path, header, true), nil); err != nil {
+		s.forgetCall(id)
+		return nil, err
+	}
+	uploaded := make(chan error, 1)
+	go func() { uploaded <- s.upload(id, call, body) }()
+	return s.await(ctx, id, call, uploaded)
+}
+
+// upload sends body in `http_body` frames; it answers nil once all of it
+// went up, or once an answer made the rest pointless. Window is taken for
+// bytes read, so the closing `eof` frame never waits for any.
+func (s *Session) upload(id int64, call *httpCall, body io.Reader) error {
+	buf := make([]byte, MaxChunk)
+	var seq int64
+	send := func(data []byte, eof bool) error {
+		h := frame.Header{"t": "http_body", "id": id, "seq": seq}
+		if eof {
+			h["eof"] = true
+		}
+		seq++
+		return s.Send(h, data)
+	}
+	for {
+		n, err := io.ReadFull(body, buf)
+		eof := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		if err != nil && !eof {
+			s.cancelCall(id)
+			call.fail(err)
+			return err
+		}
+		data := buf[:n]
+		for len(data) > 0 {
+			k, ok := call.take(len(data))
+			if !ok {
+				s.cancelCall(id)
+				return nil
+			}
+			last := eof && k == len(data)
+			if err := send(data[:k], last); err != nil {
+				call.fail(err)
+				return err
+			}
+			data = data[k:]
+			if last {
+				return nil
+			}
+		}
+		if eof {
+			if err := send(nil, true); err != nil {
+				call.fail(err)
+				return err
+			}
+			return nil
+		}
+	}
+}
+
+func httpReq(id int64, method, path string, header http.Header, stream bool) frame.Header {
 	var headers [][]string
 	for k, vs := range header {
 		for _, v := range vs {
 			headers = append(headers, []string{k, v})
 		}
 	}
-	err := s.Send(frame.Header{"t": "http_req", "id": id, "method": method, "path": path, "headers": headers}, body)
-	if err != nil {
-		cleanup()
-		return nil, err
+	h := frame.Header{"t": "http_req", "id": id, "method": method, "path": path, "headers": headers}
+	if stream {
+		h["stream"] = true
 	}
+	return h
+}
 
-	select {
-	case resp, ok := <-call.head:
-		if !ok {
+func (s *Session) newCall() (int64, *httpCall) {
+	id := s.ownID()
+	call := newHTTPCall()
+	s.mu.Lock()
+	s.https[id] = call
+	s.mu.Unlock()
+	return id, call
+}
+
+func (s *Session) forgetCall(id int64) {
+	s.mu.Lock()
+	delete(s.https, id)
+	s.mu.Unlock()
+}
+
+func (s *Session) cancelCall(id int64) {
+	_ = s.Send(frame.Header{"t": "http_cancel", "id": id}, nil)
+}
+
+// await waits for HKr's answer. A streamed call whose upload failed before
+// any answer fails with the upload's error.
+func (s *Session) await(ctx context.Context, id int64, call *httpCall, uploaded chan error) (*http.Response, error) {
+	cleanup := func() { s.forgetCall(id) }
+	stop := context.AfterFunc(ctx, func() {
+		if uploaded != nil {
+			s.cancelCall(id)
+		}
+		call.fail(ctx.Err())
+	})
+	defer stop()
+	for {
+		select {
+		case resp, ok := <-call.head:
+			if !ok {
+				cleanup()
+				if uploaded != nil {
+					if err := <-uploaded; err != nil {
+						return nil, err
+					}
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, errClosed
+			}
+			resp.Body = &cleanupBody{ReadCloser: resp.Body, cleanup: cleanup}
+			return resp, nil
+		case err := <-uploaded:
+			if err != nil {
+				cleanup()
+				return nil, err
+			}
+			uploaded = nil
+		case <-s.done:
 			cleanup()
 			return nil, errClosed
 		}
-		resp.Body = &cleanupBody{ReadCloser: resp.Body, cleanup: cleanup}
-		return resp, nil
-	case <-ctx.Done():
-		cleanup()
-		return nil, ctx.Err()
-	case <-s.done:
-		cleanup()
-		return nil, errClosed
 	}
 }
 
@@ -180,124 +318,4 @@ type cleanupBody struct {
 func (b *cleanupBody) Close() error {
 	b.once.Do(b.cleanup)
 	return b.ReadCloser.Close()
-}
-
-// tcpConn is one CONNECT spliced through HKr (`tcp_open`): the run's S3.
-type tcpConn struct {
-	s      *Session
-	sid    int64
-	opened chan error
-	in     *inbox
-	mu     sync.Mutex
-	cond   *sync.Cond
-	credit int
-	closed bool
-}
-
-func (t *tcpConn) receive(h frame.Header, body []byte) {
-	switch frame.String(h, "t") {
-	case "tcp_open":
-		select { // a repeated tcp_open must not block the socket's reader
-		case t.opened <- nil:
-		default:
-		}
-	case "tcp_data":
-		t.in.push(body, false)
-	case "tcp_window":
-		t.mu.Lock()
-		t.credit += int(frame.Int(h, "bytes"))
-		t.mu.Unlock()
-		t.cond.Broadcast()
-	case "tcp_close":
-		reason := frame.String(h, "reason")
-		select {
-		case t.opened <- fmt.Errorf("%w: %s", ErrRefused, reason):
-		default:
-		}
-		t.remoteClose()
-	}
-}
-
-func (t *tcpConn) remoteClose() {
-	t.mu.Lock()
-	t.closed = true
-	t.mu.Unlock()
-	t.cond.Broadcast()
-	t.in.push(nil, true)
-}
-
-// DialTCP opens host:port through HKr for runID; HKr decides whether it may.
-func (s *Session) DialTCP(ctx context.Context, runID, host string, port int) (io.ReadWriteCloser, error) {
-	sid := s.ownID()
-	t := &tcpConn{s: s, sid: sid, opened: make(chan error, 1), credit: Window}
-	t.cond = sync.NewCond(&t.mu)
-	t.in = newInbox(func(n int) {
-		_ = s.Send(frame.Header{"t": "tcp_window", "sid": sid, "bytes": n}, nil)
-	})
-	s.mu.Lock()
-	s.tcps[sid] = t
-	s.mu.Unlock()
-
-	if err := s.Send(frame.Header{"t": "tcp_open", "sid": sid, "host": host, "port": port, "run_id": runID}, nil); err != nil {
-		t.forget()
-		return nil, err
-	}
-	select {
-	case err := <-t.opened:
-		if err != nil {
-			t.forget()
-			return nil, err
-		}
-		return t, nil
-	case <-ctx.Done():
-		_ = t.Close()
-		return nil, ctx.Err()
-	case <-s.done:
-		t.forget()
-		return nil, errClosed
-	}
-}
-
-func (t *tcpConn) Read(p []byte) (int, error) { return t.in.Read(p) }
-
-func (t *tcpConn) Write(p []byte) (int, error) {
-	written := 0
-	for len(p) > 0 {
-		t.mu.Lock()
-		for t.credit <= 0 && !t.closed {
-			t.cond.Wait()
-		}
-		if t.closed {
-			t.mu.Unlock()
-			return written, io.ErrClosedPipe
-		}
-		n := min(len(p), t.credit, MaxChunk)
-		t.credit -= n
-		t.mu.Unlock()
-		if err := t.s.Send(frame.Header{"t": "tcp_data", "sid": t.sid}, p[:n]); err != nil {
-			return written, err
-		}
-		written += n
-		p = p[n:]
-	}
-	return written, nil
-}
-
-func (t *tcpConn) Close() error {
-	t.mu.Lock()
-	already := t.closed
-	t.closed = true
-	t.mu.Unlock()
-	t.cond.Broadcast()
-	if !already {
-		_ = t.s.Send(frame.Header{"t": "tcp_close", "sid": t.sid}, nil)
-	}
-	t.forget()
-	return nil
-}
-
-func (t *tcpConn) forget() {
-	t.s.mu.Lock()
-	delete(t.s.tcps, t.sid)
-	t.s.mu.Unlock()
 }

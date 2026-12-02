@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -20,10 +19,11 @@ type fakeEngine struct {
 	mu      sync.Mutex
 	calls   []string
 	created map[string]any
-	auth    string
 	archive []byte
 	output  []byte
 	exit    int
+	loaded  []byte
+	loadErr string
 }
 
 func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
@@ -33,11 +33,15 @@ func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/v1.41")
 
 	switch {
-	case r.Method == http.MethodPost && path == "/images/create":
-		f.auth = r.Header.Get("X-Registry-Auth")
-		_, _ = w.Write([]byte(`{"status":"done"}`))
-	case r.Method == http.MethodGet && strings.HasPrefix(path, "/images/"):
-		_, _ = w.Write([]byte(`{"RepoDigests":["r/i@sha256:abc"]}`))
+	case r.Method == http.MethodPost && path == "/images/load":
+		if r.Header.Get("Content-Type") == "application/x-tar" {
+			f.loaded, _ = io.ReadAll(r.Body)
+		}
+		if f.loadErr != "" {
+			_, _ = w.Write([]byte(`{"error":"` + f.loadErr + `"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"stream":"Loaded image: hkr-runner:1\n"}`))
 	case r.Method == http.MethodPost && path == "/containers/create":
 		_ = json.NewDecoder(r.Body).Decode(&f.created)
 		w.WriteHeader(http.StatusCreated)
@@ -91,7 +95,6 @@ func TestProvisionDropsNetAdmin(t *testing.T) {
 	e, f := engine(t)
 	got, err := e.Provision(context.Background(), Spec{
 		Image:       "r/i:t",
-		Pull:        &Pull{Registry: "https://r", Username: "AWS", Password: "p"},
 		Env:         [][2]string{{"A", "1"}},
 		Workdir:     "/root/engagements/x",
 		RunID:       "run1",
@@ -100,7 +103,7 @@ func TestProvisionDropsNetAdmin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ID != "c0ffee" || got.Digest != "sha256:abc" {
+	if got.ID != "c0ffee" {
 		t.Fatalf("got %+v", got)
 	}
 
@@ -124,10 +127,28 @@ func TestProvisionDropsNetAdmin(t *testing.T) {
 	if labels["hkr.run_id"] != "run1" || labels["hkr.connector"] != "c1" {
 		t.Fatalf("labels %v", labels)
 	}
+	for _, c := range f.calls {
+		if strings.Contains(c, "/images/create") {
+			t.Fatalf("provision pulled: %v", f.calls)
+		}
+	}
+}
 
-	auth, _ := base64.URLEncoding.DecodeString(f.auth)
-	if !strings.Contains(string(auth), `"password":"p"`) {
-		t.Fatalf("registry auth %q", auth)
+func TestLoadPostsTheTarball(t *testing.T) {
+	e, f := engine(t)
+	if err := e.Load(context.Background(), strings.NewReader("tarball")); err != nil {
+		t.Fatal(err)
+	}
+	if string(f.loaded) != "tarball" {
+		t.Fatalf("loaded %q", f.loaded)
+	}
+}
+
+func TestLoadReportsAnEngineError(t *testing.T) {
+	e, f := engine(t)
+	f.loadErr = "invalid tar header"
+	if err := e.Load(context.Background(), strings.NewReader("x")); err == nil || !strings.Contains(err.Error(), "invalid tar header") {
+		t.Fatalf("got %v", err)
 	}
 }
 
@@ -310,4 +331,16 @@ func slicesContains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func TestNameFollowsTheSocket(t *testing.T) {
+	for sock, want := range map[string]string{
+		"/var/run/docker.sock":              "docker",
+		"/run/podman/podman.sock":           "podman",
+		"/run/user/1000/podman/podman.sock": "podman",
+	} {
+		if got := onSocket(sock).Name(); got != want {
+			t.Errorf("%s: %q, want %q", sock, got, want)
+		}
+	}
 }

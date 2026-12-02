@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -81,6 +80,14 @@ func onSocket(sock string) *Engine {
 	return &Engine{base: "http://engine/" + apiVersion, client: &http.Client{Transport: transport}, Socket: sock}
 }
 
+// Name is "podman" or "docker", from the socket the engine answers on.
+func (e *Engine) Name() string {
+	if strings.Contains(e.Socket, "podman") {
+		return "podman"
+	}
+	return "docker"
+}
+
 func (e *Engine) ping(ctx context.Context) error {
 	resp, err := e.do(ctx, http.MethodGet, "/_ping", nil, nil, nil)
 	if err != nil {
@@ -90,15 +97,9 @@ func (e *Engine) ping(ctx context.Context) error {
 	return nil
 }
 
-// Pull is a registry login for one image.
-type Pull struct {
-	Registry, Username, Password string
-}
-
 // Spec is what HKr's `provision` asks for.
 type Spec struct {
 	Image       string
-	Pull        *Pull
 	Env         [][2]string
 	Workdir     string
 	RunID       string
@@ -107,15 +108,13 @@ type Spec struct {
 
 // Started is the container HKr will drive.
 type Started struct {
-	ID, Digest string
+	ID string
 }
 
-// Provision pulls the image, creates the container with no network, and
-// starts it. The runner's entrypoint waits for HKr before the agent works.
+// Provision creates the container from an image already loaded (Load),
+// with no network, and starts it. The runner's entrypoint waits for HKr
+// before the agent works.
 func (e *Engine) Provision(ctx context.Context, s Spec) (Started, error) {
-	if err := e.pull(ctx, s.Image, s.Pull); err != nil {
-		return Started{}, err
-	}
 	env := make([]string, 0, len(s.Env))
 	for _, kv := range s.Env {
 		env = append(env, kv[0]+"="+kv[1])
@@ -145,27 +144,24 @@ func (e *Engine) Provision(ctx context.Context, s Spec) (Started, error) {
 		return Started{}, fmt.Errorf("start: %w", err)
 	}
 	_ = resp.Body.Close()
-	return Started{ID: created.Id, Digest: e.digest(ctx, s.Image)}, nil
+	return Started{ID: created.Id}, nil
 }
 
-func (e *Engine) pull(ctx context.Context, image string, p *Pull) error {
-	ref, tag := image, "latest"
-	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
-		ref, tag = image[:i], image[i+1:]
-	}
-	header := http.Header{}
-	if p != nil {
-		auth, _ := json.Marshal(map[string]string{"username": p.Username, "password": p.Password, "serveraddress": p.Registry})
-		header.Set("X-Registry-Auth", base64.URLEncoding.EncodeToString(auth))
-	}
-	q := url.Values{"fromImage": {ref}, "tag": {tag}}
-	resp, err := e.do(ctx, http.MethodPost, "/images/create?"+q.Encode(), header, nil, nil)
+// Load loads an image from a `docker save` tarball.
+func (e *Engine) Load(ctx context.Context, tarball io.Reader) error {
+	h := http.Header{"Content-Type": {"application/x-tar"}}
+	resp, err := e.do(ctx, http.MethodPost, "/images/load?quiet=1", h, tarball, nil)
 	if err != nil {
-		return fmt.Errorf("pull %s: %w", image, err)
+		return fmt.Errorf("load: %w", err)
 	}
-	defer resp.Body.Close()
-	// The pull streams progress; an error arrives in the stream.
-	dec := json.NewDecoder(resp.Body)
+	defer func() { _ = resp.Body.Close() }()
+	return progressError(resp.Body)
+}
+
+// progressError reads an Engine API progress stream, in which an error
+// arrives as a message rather than a status.
+func progressError(r io.Reader) error {
+	dec := json.NewDecoder(r)
 	for {
 		var msg struct{ Error string }
 		if err := dec.Decode(&msg); err != nil {
@@ -175,22 +171,9 @@ func (e *Engine) pull(ctx context.Context, image string, p *Pull) error {
 			return err
 		}
 		if msg.Error != "" {
-			return fmt.Errorf("pull %s: %s", image, msg.Error)
+			return fmt.Errorf("load: %s", msg.Error)
 		}
 	}
-}
-
-func (e *Engine) digest(ctx context.Context, image string) string {
-	var img struct{ RepoDigests []string }
-	if err := e.json(ctx, http.MethodGet, "/images/"+url.PathEscape(image)+"/json", nil, &img); err != nil {
-		return ""
-	}
-	for _, d := range img.RepoDigests {
-		if i := strings.Index(d, "@"); i >= 0 {
-			return d[i+1:]
-		}
-	}
-	return ""
 }
 
 // ExecSpec is one command.

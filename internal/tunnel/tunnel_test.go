@@ -359,47 +359,6 @@ func TestForwardsHTTPAndStreamsTheAnswer(t *testing.T) {
 	}
 }
 
-func TestDialTCPRefusedAndSpliced(t *testing.T) {
-	c, f := client(t, "")
-	run(t, c)
-	ws := <-f.ready
-	ctx := context.Background()
-	for c.Session() == nil {
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	refused := make(chan error, 1)
-	go func() { _, err := c.Session().DialTCP(ctx, "r1", "evil.example", 443); refused <- err }()
-	h, _ := f.read(ctx, ws)
-	f.write(ctx, ws, frame.Header{"t": "tcp_close", "sid": frame.Int(h, "sid"), "reason": "not_allowed"}, nil)
-	if err := <-refused; !errors.Is(err, ErrRefused) {
-		t.Fatalf("want ErrRefused, got %v", err)
-	}
-
-	conn := make(chan io.ReadWriteCloser, 1)
-	go func() {
-		rw, err := c.Session().DialTCP(ctx, "r1", "bucket.s3.amazonaws.com", 443)
-		if err != nil {
-			t.Error(err)
-		}
-		conn <- rw
-	}()
-	h, _ = f.read(ctx, ws)
-	sid := frame.Int(h, "sid")
-	f.write(ctx, ws, frame.Header{"t": "tcp_open", "sid": sid, "ok": true}, nil)
-	rw := <-conn
-	_, _ = rw.Write([]byte("up"))
-	h, body := f.read(ctx, ws)
-	if frame.String(h, "t") != "tcp_data" || string(body) != "up" {
-		t.Fatalf("got %v %q", h, body)
-	}
-	f.write(ctx, ws, frame.Header{"t": "tcp_data", "sid": sid}, []byte("down"))
-	buf := make([]byte, 4)
-	if _, err := io.ReadFull(rw, buf); err != nil || string(buf) != "down" {
-		t.Fatalf("read %q %v", buf, err)
-	}
-}
-
 func itoa(n int) string { return strings.TrimSpace(strings.Repeat(" ", 0) + fmt.Sprint(n)) }
 
 // A body larger than a frame arrives as chunks ahead of its res, within the
@@ -541,5 +500,133 @@ func TestPassesOnExclusionsFromReadyAndFromEdits(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("an edit never reached OnExclusions")
+	}
+}
+
+// streamed starts c and an HTTPStream of body against the fake HKr, and
+// returns the socket and the read http_req.
+func streamed(t *testing.T, body io.Reader) (*peer, frame.Header, chan error) {
+	c, f := client(t, "")
+	run(t, c)
+	ws := <-f.ready
+	for c.Session() == nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+	done := make(chan error, 1)
+	go func() {
+		resp, err := c.Session().HTTPStream(context.Background(), http.MethodPut, "/api/runs/r1/archive/evidence/a.tar", http.Header{}, body)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		done <- err
+	}()
+	h, _ := f.read(context.Background(), ws)
+	if frame.String(h, "t") != "http_req" || h["stream"] != true {
+		t.Fatalf("first frame %v", h)
+	}
+	return ws, h, done
+}
+
+type wsFrame struct {
+	h    frame.Header
+	body []byte
+}
+
+// frames reads ws in the background: a read that times out would close it.
+func frames(ws *peer) chan wsFrame {
+	out := make(chan wsFrame, 64)
+	go func() {
+		defer close(out)
+		for {
+			h, body, err := ws.read(context.Background())
+			if err != nil {
+				return
+			}
+			out <- wsFrame{h, body}
+		}
+	}()
+	return out
+}
+
+func TestAStreamedBodyStopsAtTheWindow(t *testing.T) {
+	ws, req, _ := streamed(t, bytes.NewReader(bytes.Repeat([]byte("x"), 6<<20)))
+	in := frames(ws)
+	got := 0
+	for got < Window {
+		f := <-in
+		got += len(f.body)
+	}
+	select {
+	case f := <-in:
+		t.Fatalf("sent past the window: %v", f.h)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if got != Window {
+		t.Fatalf("sent %d bytes before stopping, want the window %d", got, Window)
+	}
+
+	(&fakeHKr{}).write(context.Background(), ws, frame.Header{"t": "http_window", "id": frame.Int(req, "id"), "bytes": 2 << 20}, nil)
+	var last frame.Header
+	for last == nil {
+		f := <-in
+		got += len(f.body)
+		if f.h["eof"] == true {
+			last = f.h
+		}
+	}
+	if got != 6<<20 || frame.Int(last, "seq") < 1 {
+		t.Fatalf("got %d bytes, last %v", got, last)
+	}
+}
+
+func TestAnAnswerBeforeTheEndCancelsTheUpload(t *testing.T) {
+	ws, req, done := streamed(t, bytes.NewReader(bytes.Repeat([]byte("x"), 6<<20)))
+	id := frame.Int(req, "id")
+	(&fakeHKr{}).write(context.Background(), ws, frame.Header{"t": "http_res", "id": id, "status": 403, "headers": []any{}}, nil)
+	(&fakeHKr{}).write(context.Background(), ws, frame.Header{"t": "http_chunk", "id": id, "eof": true}, nil)
+	(&fakeHKr{}).write(context.Background(), ws, frame.Header{"t": "http_window", "id": id, "bytes": 8 << 20}, nil)
+
+	in := frames(ws)
+	cancelled := false
+	for done := false; !done; {
+		select {
+		case f := <-in:
+			switch frame.String(f.h, "t") {
+			case "http_cancel":
+				cancelled = true
+			case "http_body":
+				if cancelled {
+					t.Fatal("body sent after http_cancel")
+				}
+			}
+		case <-time.After(time.Second):
+			done = true
+		}
+	}
+	if !cancelled {
+		t.Fatal("no http_cancel after an early answer")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("the early answer did not reach the caller: %v", err)
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("client went away") }
+
+func TestAnUnreadableBodyCancelsTheCall(t *testing.T) {
+	ws, _, done := streamed(t, io.MultiReader(bytes.NewReader([]byte("part")), failingReader{}))
+	for {
+		h, _, err := ws.read(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if frame.String(h, "t") == "http_cancel" {
+			break
+		}
+	}
+	if err := <-done; err == nil {
+		t.Fatal("a call whose body failed answered without error")
 	}
 }

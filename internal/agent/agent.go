@@ -16,12 +16,14 @@ import (
 	"time"
 
 	"github.com/chrom-ar/hkr-connector/internal/frame"
+	"github.com/chrom-ar/hkr-connector/internal/imagecache"
 	"github.com/chrom-ar/hkr-connector/internal/runtime"
 	"github.com/chrom-ar/hkr-connector/internal/tunnel"
 )
 
 // Runtime is the container engine (package runtime's Engine).
 type Runtime interface {
+	Load(ctx context.Context, tarball io.Reader) error
 	Provision(ctx context.Context, s runtime.Spec) (runtime.Started, error)
 	PID(ctx context.Context, id string) (int, error)
 	Exec(ctx context.Context, id string, s runtime.ExecSpec) (runtime.ExecResult, error)
@@ -44,6 +46,7 @@ type Net interface {
 type Agent struct {
 	Runtime     Runtime
 	Net         Net
+	Images      *imagecache.Cache
 	ConnectorID string
 	// OnStarted runs once a toolbox is fenced, e.g. to read its refusals.
 	OnStarted func(pid int, runID string)
@@ -52,6 +55,8 @@ type Agent struct {
 
 	mu      sync.Mutex
 	runID   string
+	image   string // the running toolbox's
+	loaded  string // the image loaded last
 	address netip.Prefix
 	scripts atomic.Int64
 }
@@ -117,6 +122,12 @@ func (a *Agent) Handle(ctx context.Context, r *tunnel.Request) {
 		result = map[string]any{"addresses": list}
 	case "image_digest":
 		result = map[string]any{"digest": nil}
+	case "image_have":
+		result = a.imageHave(r.Args)
+	case "image_blob":
+		err = a.imageBlob(r.Args, r.Input)
+	case "image_load":
+		result, err = a.imageLoad(ctx, r.Args)
 	default:
 		err = fmt.Errorf("unknown operation %q", r.Op)
 	}
@@ -162,12 +173,6 @@ func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]
 			}
 		}
 	}
-	if pull, ok := args["image_pull"].(map[string]any); ok {
-		spec.Pull = &runtime.Pull{
-			Registry: frame.String(pull, "registry"), Username: frame.String(pull, "username"),
-			Password: frame.String(pull, "password"),
-		}
-	}
 
 	started, err := a.Runtime.Provision(ctx, spec)
 	if err != nil {
@@ -178,12 +183,13 @@ func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]
 		var addr netip.Prefix
 		if addr, err = a.Net.Plumb(ctx, pid); err == nil {
 			a.mu.Lock()
-			a.runID, a.address = spec.RunID, addr
+			a.runID, a.address, a.image = spec.RunID, addr, spec.Image
 			a.mu.Unlock()
+			a.pin()
 			if a.OnStarted != nil {
 				a.OnStarted(pid, spec.RunID)
 			}
-			return map[string]any{"container_id": started.ID, "digest": started.Digest}, nil
+			return map[string]any{"container_id": started.ID, "digest": a.Images.Digest(spec.Image)}, nil
 		}
 	}
 	// Unfenced: it never runs.
@@ -272,12 +278,68 @@ func streamCapped(src io.Reader, max int64, send func([]byte) error) error {
 	}
 }
 
+func (a *Agent) imageHave(args map[string]any) map[string]any {
+	var digests []string
+	if list, ok := args["digests"].([]any); ok {
+		for _, d := range list {
+			if s, ok := d.(string); ok {
+				digests = append(digests, s)
+			}
+		}
+	}
+	return map[string]any{"missing": a.Images.Missing(digests)}
+}
+
+func (a *Agent) imageBlob(args map[string]any, body io.Reader) error {
+	return a.Images.Put(frame.String(args, "digest"), frame.Int(args, "size"), body)
+}
+
+// imageLoad loads a relayed image into the runtime, tagged ref.
+func (a *Agent) imageLoad(ctx context.Context, args map[string]any) (map[string]any, error) {
+	ref := frame.String(args, "ref")
+	m, err := imagecache.ParseManifest(frame.String(args, "manifest"), frame.String(args, "digest"))
+	if err != nil {
+		return nil, err
+	}
+	tarball, err := a.Images.Archive(ref, m)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tarball.Close() }()
+	if err := a.Runtime.Load(ctx, tarball); err != nil {
+		return nil, err
+	}
+	if err := a.Images.Loaded(ref, m); err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	a.loaded = ref
+	a.mu.Unlock()
+	a.pin()
+	return map[string]any{"image_id": m.Config, "digest": m.Digest}, nil
+}
+
+// pin keeps the image loaded last and the running toolbox's from eviction.
+func (a *Agent) pin() {
+	a.mu.Lock()
+	refs := []string{a.loaded, a.image}
+	a.mu.Unlock()
+	var blobs []string
+	for _, ref := range refs {
+		if ref != "" {
+			blobs = append(blobs, a.Images.BlobsOf(ref)...)
+		}
+	}
+	a.Images.Pin(blobs)
+}
+
 func (a *Agent) cleanup(ctx context.Context, id string) {
 	_ = a.Runtime.Remove(ctx, id)
 	a.Net.Unplumb(ctx)
 	a.mu.Lock()
-	a.runID, a.address = "", netip.Prefix{}
+	a.runID, a.address, a.image = "", netip.Prefix{}, ""
 	a.mu.Unlock()
+	a.pin()
 	if a.OnStopped != nil {
 		a.OnStopped()
 	}

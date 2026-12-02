@@ -1,44 +1,41 @@
 package listener
 
 import (
-	"bufio"
 	"context"
-	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/chrom-ar/hkr-connector/internal/tunnel"
 )
 
 type fakeUp struct {
 	gotPath   string
 	gotHeader http.Header
 	gotBody   string
-	dialed    string
-	refuse    bool
+	streamed  bool
 }
 
 func (f *fakeUp) HTTP(_ context.Context, method, path string, h http.Header, body []byte) (*http.Response, error) {
 	f.gotPath, f.gotHeader, f.gotBody = path, h, string(body)
+	return accepted(), nil
+}
+
+func (f *fakeUp) HTTPStream(_ context.Context, method, path string, h http.Header, body io.Reader) (*http.Response, error) {
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	f.gotPath, f.gotHeader, f.gotBody, f.streamed = path, h, string(raw), true
+	return accepted(), nil
+}
+
+func accepted() *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusAccepted,
 		Header:     http.Header{"Content-Type": {"application/json"}},
 		Body:       io.NopCloser(strings.NewReader(`{"accepted":0}`)),
-	}, nil
-}
-
-func (f *fakeUp) DialTCP(_ context.Context, runID, host string, port int) (io.ReadWriteCloser, error) {
-	f.dialed = runID + "|" + host
-	if f.refuse {
-		return nil, tunnel.ErrRefused
 	}
-	a, b := net.Pipe()
-	go func() { _, _ = io.Copy(b, b) }() // echo
-	return a, nil
 }
 
 func TestForwardsIngestPath(t *testing.T) {
@@ -74,66 +71,52 @@ func TestListenerReturns503WhileDown(t *testing.T) {
 	}
 }
 
-func TestRefusesATooLargeBody(t *testing.T) {
+func serve(h http.Handler, req *http.Request) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	body := strings.NewReader(strings.Repeat("x", MaxBody+1))
-	HTTP(func() Upstream { return &fakeUp{} }).ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/events", body))
-	if rec.Code != 413 {
-		t.Fatalf("got %d", rec.Code)
-	}
+	h.ServeHTTP(rec, req)
+	return rec
 }
 
-func connect(t *testing.T, up Upstream, line string) (*bufio.Reader, net.Conn) {
-	t.Helper()
-	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-	go func() { _ = Connect(l, func() Upstream { return up }, func() string { return "run1" }) }()
-	c, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Close() })
-	_, _ = io.WriteString(c, line)
-	return bufio.NewReader(c), c
+func put(body io.Reader, size int64) *http.Request {
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPut, "/api/runs/r1/archive/evidence/a.tar", body)
+	req.ContentLength = size
+	return req
 }
 
-func TestConnectSplicesBytes(t *testing.T) {
+func TestASmallBodyGoesInline(t *testing.T) {
 	up := &fakeUp{}
-	r, c := connect(t, up, "CONNECT bucket.s3.us-east-1.amazonaws.com:443 HTTP/1.1\r\nHost: x\r\n\r\n")
-
-	status, _ := r.ReadString('\n')
-	if !strings.Contains(status, "200") {
-		t.Fatalf("status %q", status)
-	}
-	for line, _ := r.ReadString('\n'); line != "\r\n"; line, _ = r.ReadString('\n') {
-	}
-	_, _ = io.WriteString(c, "ping")
-	buf := make([]byte, 4)
-	if _, err := io.ReadFull(r, buf); err != nil || string(buf) != "ping" {
-		t.Fatalf("echo %q %v", buf, err)
-	}
-	if up.dialed != "run1|bucket.s3.us-east-1.amazonaws.com" {
-		t.Fatalf("dialed %q", up.dialed)
+	body := strings.Repeat("x", InlineBody)
+	rec := serve(HTTP(func() Upstream { return up }), put(strings.NewReader(body), int64(len(body))))
+	if rec.Code != http.StatusAccepted || up.streamed || up.gotBody != body {
+		t.Fatalf("got %d, streamed %v, %d bytes", rec.Code, up.streamed, len(up.gotBody))
 	}
 }
 
-func TestConnectRefusedIs403(t *testing.T) {
-	r, _ := connect(t, &fakeUp{refuse: true}, "CONNECT evil.example:443 HTTP/1.1\r\nHost: x\r\n\r\n")
-	status, _ := r.ReadString('\n')
-	if !strings.Contains(status, "403") {
-		t.Fatalf("status %q", status)
+func TestABigOrChunkedBodyStreams(t *testing.T) {
+	for name, size := range map[string]int64{"big": InlineBody + 1, "chunked": -1} {
+		up := &fakeUp{}
+		body := strings.Repeat("x", InlineBody+1)
+		rec := serve(HTTP(func() Upstream { return up }), put(strings.NewReader(body), size))
+		if rec.Code != http.StatusAccepted || !up.streamed || up.gotBody != body {
+			t.Fatalf("%s: got %d, streamed %v, %d bytes", name, rec.Code, up.streamed, len(up.gotBody))
+		}
 	}
 }
 
-func TestOnlyConnectIsProxied(t *testing.T) {
-	r, _ := connect(t, &fakeUp{}, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
-	status, _ := r.ReadString('\n')
-	if !strings.Contains(status, "405") {
-		t.Fatalf("status %q", status)
+func TestABodyOverTheCapIs413(t *testing.T) {
+	const capBytes = 1 << 20
+	h := handler{up: func() Upstream { return &fakeUp{} }, maxStream: capBytes}
+	if rec := serve(h, put(strings.NewReader(""), capBytes+1)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("declared over the cap: %d", rec.Code)
+	}
+	over := strings.NewReader(strings.Repeat("x", capBytes+1))
+	if rec := serve(h, put(over, -1)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked over the cap: %d", rec.Code)
 	}
 }
 
-var _ = errors.New
+func TestTheDefaultCapIsTwoGiB(t *testing.T) {
+	if MaxStreamBody != 2<<30 {
+		t.Fatalf("MaxStreamBody %d", MaxStreamBody)
+	}
+}

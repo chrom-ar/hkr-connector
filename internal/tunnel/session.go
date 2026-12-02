@@ -39,9 +39,8 @@ type Session struct {
 
 	mu       sync.Mutex
 	requests map[int64]*Request // HKr's ids
-	nextID   int64              // ours: http and tcp
+	nextID   int64              // ours: http calls
 	https    map[int64]*httpCall
-	tcps     map[int64]*tcpConn
 }
 
 func newSession(ws *websocket.Conn, h Handler, outbound *seal.Stream) *Session {
@@ -49,7 +48,7 @@ func newSession(ws *websocket.Conn, h Handler, outbound *seal.Stream) *Session {
 		ws: ws, handler: h, outbound: outbound,
 		prio: make(chan []byte, 16), normal: make(chan []byte, 64),
 		done:     make(chan struct{}),
-		requests: map[int64]*Request{}, https: map[int64]*httpCall{}, tcps: map[int64]*tcpConn{},
+		requests: map[int64]*Request{}, https: map[int64]*httpCall{},
 	}
 }
 
@@ -63,9 +62,6 @@ func (s *Session) close() {
 		}
 		for _, h := range s.https {
 			h.fail(errClosed)
-		}
-		for _, t := range s.tcps {
-			t.remoteClose()
 		}
 	})
 }
@@ -140,20 +136,12 @@ func (s *Session) dispatch(ctx context.Context, h frame.Header, body []byte) {
 		if r := s.request(id); r != nil {
 			r.abort()
 		}
-	case "http_res", "http_chunk":
+	case "http_res", "http_chunk", "http_window":
 		s.mu.Lock()
 		call := s.https[id]
 		s.mu.Unlock()
 		if call != nil {
 			call.receive(h, body)
-		}
-	case "tcp_open", "tcp_data", "tcp_window", "tcp_close":
-		sid := frame.Int(h, "sid")
-		s.mu.Lock()
-		t := s.tcps[sid]
-		s.mu.Unlock()
-		if t != nil {
-			t.receive(h, body)
 		}
 	}
 }

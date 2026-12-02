@@ -21,9 +21,10 @@ can read exactly what it does before you run it. See
 - Docker or Podman.
 - `iproute2`, `nftables` and `util-linux`, which most distributions ship.
 - Root, because it creates the toolbox's network and fences it.
-- Outbound HTTPS to HKr. `HTTPS_PROXY` is honoured.
-- For now, outbound HTTPS to Amazon ECR to pull the toolbox image. A later
-  version relays the image through the one connection.
+- Outbound HTTPS to HKr, and nothing else: the toolbox image comes through
+  the same connection. `HTTPS_PROXY` is honoured.
+- About 8 GiB of disk for the toolbox image (`hkr-connector run
+  --image-cache-gb N` to change it).
 
 ## Install
 

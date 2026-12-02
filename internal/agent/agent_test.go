@@ -3,12 +3,18 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chrom-ar/hkr-connector/internal/imagecache"
 
 	"github.com/chrom-ar/hkr-connector/internal/runtime"
 )
@@ -19,6 +25,7 @@ type fakeRuntime struct {
 	written   map[string][]byte
 	state     string
 	failStart bool
+	loaded    []byte
 }
 
 func (f *fakeRuntime) Provision(_ context.Context, s runtime.Spec) (runtime.Started, error) {
@@ -27,7 +34,12 @@ func (f *fakeRuntime) Provision(_ context.Context, s runtime.Spec) (runtime.Star
 	if f.failStart {
 		return runtime.Started{}, errors.New("pull failed")
 	}
-	return runtime.Started{ID: "c0ffee", Digest: "sha256:d"}, nil
+	return runtime.Started{ID: "c0ffee"}, nil
+}
+func (f *fakeRuntime) Load(_ context.Context, tarball io.Reader) error {
+	f.calls = append(f.calls, "load")
+	f.loaded, _ = io.ReadAll(tarball)
+	return nil
 }
 func (f *fakeRuntime) PID(context.Context, string) (int, error) { return 4242, nil }
 func (f *fakeRuntime) Exec(_ context.Context, _ string, s runtime.ExecSpec) (runtime.ExecResult, error) {
@@ -72,17 +84,21 @@ func (f *fakeNet) Plumb(_ context.Context, pid int) (netip.Prefix, error) {
 }
 func (f *fakeNet) Unplumb(context.Context) { f.calls = append(f.calls, "unplumb") }
 
-func agent() (*Agent, *fakeRuntime, *fakeNet) {
+func agent(t *testing.T) (*Agent, *fakeRuntime, *fakeNet) {
+	t.Helper()
 	rt, nw := &fakeRuntime{state: "running"}, &fakeNet{}
-	return &Agent{Runtime: rt, Net: nw, ConnectorID: "c1"}, rt, nw
+	images, err := imagecache.Open(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Agent{Runtime: rt, Net: nw, ConnectorID: "c1", Images: images}, rt, nw
 }
 
 func TestProvisionPlumbsBeforeAnswering(t *testing.T) {
-	a, rt, nw := agent()
+	a, rt, nw := agent(t)
 	res, err := a.provision(context.Background(), map[string]any{
 		"image": "r/i:t", "run_id": "run1", "workdir": "/w",
-		"env":        []any{[]any{"A", "1"}},
-		"image_pull": map[string]any{"registry": "https://r", "username": "AWS", "password": "p"},
+		"env": []any{[]any{"A", "1"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +106,7 @@ func TestProvisionPlumbsBeforeAnswering(t *testing.T) {
 	if res["container_id"] != "c0ffee" || len(nw.calls) != 1 || nw.calls[0] != "plumb" {
 		t.Fatalf("res %v net %v", res, nw.calls)
 	}
-	if rt.spec.Pull == nil || rt.spec.Pull.Password != "p" || rt.spec.Env[0] != [2]string{"A", "1"} || rt.spec.ConnectorID != "c1" {
+	if rt.spec.Env[0] != [2]string{"A", "1"} || rt.spec.ConnectorID != "c1" {
 		t.Fatalf("spec %+v", rt.spec)
 	}
 	if a.RunID() != "run1" {
@@ -99,7 +115,7 @@ func TestProvisionPlumbsBeforeAnswering(t *testing.T) {
 }
 
 func TestAContainerThatCannotBeFencedIsRemoved(t *testing.T) {
-	a, rt, nw := agent()
+	a, rt, nw := agent(t)
 	nw.fail = true
 	if _, err := a.provision(context.Background(), map[string]any{"image": "i", "run_id": "run1"}); err == nil {
 		t.Fatal("provisioned without a boundary")
@@ -110,7 +126,7 @@ func TestAContainerThatCannotBeFencedIsRemoved(t *testing.T) {
 }
 
 func TestExecScriptIsWrittenThenRun(t *testing.T) {
-	a, rt, _ := agent()
+	a, rt, _ := agent(t)
 	out, res, err := a.execScript(context.Background(), "c0ffee", map[string]any{}, []byte("echo hi"))
 	if err != nil || string(out) != "ok" || res["exit_code"] != 0 {
 		t.Fatalf("%q %v %v", out, res, err)
@@ -128,7 +144,7 @@ func TestExecScriptIsWrittenThenRun(t *testing.T) {
 }
 
 func TestAliveMapsGone(t *testing.T) {
-	a, rt, _ := agent()
+	a, rt, _ := agent(t)
 	rt.state = "gone"
 	if s, _ := a.Runtime.State(context.Background(), "x"); s != "gone" {
 		t.Fatal(s)
@@ -136,7 +152,7 @@ func TestAliveMapsGone(t *testing.T) {
 }
 
 func TestCleanupUnplumbs(t *testing.T) {
-	a, rt, nw := agent()
+	a, rt, nw := agent(t)
 	a.cleanup(context.Background(), "c0ffee")
 	if !contains(rt.calls, "remove") || !contains(nw.calls, "unplumb") {
 		t.Fatalf("rt %v net %v", rt.calls, nw.calls)
@@ -154,7 +170,7 @@ func contains(list []string, want string) bool {
 
 // HKr names containers; the connector acts only on its own.
 func TestRefusesAContainerItDidNotStart(t *testing.T) {
-	a, rt, _ := agent()
+	a, rt, _ := agent(t)
 	if err := a.own(context.Background(), "someone-elses"); err == nil {
 		t.Fatal("acted on a container the connector did not start")
 	}
@@ -187,4 +203,70 @@ type zeros struct{}
 func (zeros) Read(p []byte) (int, error) {
 	clear(p)
 	return len(p), nil
+}
+
+func sha(b []byte) string {
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// relayed puts config and layer in a's cache, as HKr relays them, and
+// returns the manifest and its digest.
+func relayed(t *testing.T, a *Agent, config, layer []byte) (string, string) {
+	t.Helper()
+	for _, b := range [][]byte{config, layer} {
+		if err := a.imageBlob(map[string]any{"digest": sha(b), "size": float64(len(b))}, bytes.NewReader(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, _ := json.Marshal(map[string]any{
+		"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+		"config": map[string]any{"digest": sha(config), "size": len(config)},
+		"layers": []any{map[string]any{"digest": sha(layer), "size": len(layer)}},
+	})
+	return string(m), sha(m)
+}
+
+func TestImageHaveAnswersWhatIsMissing(t *testing.T) {
+	a, _, _ := agent(t)
+	relayed(t, a, []byte("config"), []byte("layer"))
+	res := a.imageHave(map[string]any{"digests": []any{sha([]byte("config")), sha([]byte("other"))}})
+	if !reflect.DeepEqual(res["missing"], []string{sha([]byte("other"))}) {
+		t.Fatalf("missing %v", res["missing"])
+	}
+}
+
+func TestImageBlobRefusesAMismatch(t *testing.T) {
+	a, _, _ := agent(t)
+	err := a.imageBlob(map[string]any{"digest": sha([]byte("a")), "size": float64(1)}, strings.NewReader("b"))
+	if err == nil || err.Error() != "digest_mismatch" {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestImageLoadLoadsAndProvisionReportsTheDigest(t *testing.T) {
+	a, rt, _ := agent(t)
+	manifest, digest := relayed(t, a, []byte("config"), []byte("layer"))
+
+	res, err := a.imageLoad(context.Background(), map[string]any{"ref": "hkr-runner:1", "manifest": manifest, "digest": digest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["image_id"] != sha([]byte("config")) || res["digest"] != digest || !contains(rt.calls, "load") || len(rt.loaded) == 0 {
+		t.Fatalf("res %v calls %v", res, rt.calls)
+	}
+
+	got, err := a.provision(context.Background(), map[string]any{"image": "hkr-runner:1", "run_id": "run1"})
+	if err != nil || got["digest"] != digest {
+		t.Fatalf("provision %v %v", got, err)
+	}
+}
+
+func TestImageLoadRefusesAManifestThatIsNotTheDigest(t *testing.T) {
+	a, rt, _ := agent(t)
+	manifest, _ := relayed(t, a, []byte("config"), []byte("layer"))
+	_, err := a.imageLoad(context.Background(), map[string]any{"ref": "r:1", "manifest": manifest, "digest": sha([]byte("x"))})
+	if err == nil || err.Error() != "bad_manifest" || contains(rt.calls, "load") {
+		t.Fatalf("got %v, calls %v", err, rt.calls)
+	}
 }

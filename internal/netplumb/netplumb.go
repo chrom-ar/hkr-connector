@@ -121,7 +121,7 @@ func Ruleset(b boundary.Boundary, segmentDev string, dropped []net.HardwareAddr)
 	fmt.Fprintf(&r, `	chain output {
 		type filter hook output priority 0; policy drop;
 		oif "lo" accept
-		oifname "eth1" ip daddr 100.127.255.1 tcp dport { 8787, 8788 } accept
+		oifname "eth1" ip daddr 100.127.255.1 tcp dport 8787 accept
 		oifname "eth1" log prefix "hkr-drop " group %[1]d drop
 		ip daddr @excluded4 log prefix "hkr-excluded " group %[1]d drop
 		ip6 daddr @excluded6 log prefix "hkr-excluded " group %[1]d drop
@@ -174,13 +174,13 @@ func Ruleset(b boundary.Boundary, segmentDev string, dropped []net.HardwareAddr)
 	fmt.Fprintf(&r, "\t\t@ll,96,16 0x86dd @ll,304,128 { %s } accept\n", ranges(v6allow))
 	fmt.Fprintf(&r, "\t\tcounter log prefix \"hkr-l2 \" group %d drop\n\t}\n", LogGroup)
 	r.WriteString(ingressChain(segmentDev, x4, x6))
-	// The link to the connector carries ARP and TCP to its two listeners,
+	// The link to the connector carries ARP and TCP to its listener,
 	// nothing else, whatever socket sent it: options-free IPv4 (0x45),
-	// protocol 6, to 100.127.255.1, destination port 8787 or 8788.
+	// protocol 6, to 100.127.255.1, destination port 8787.
 	fmt.Fprintf(&r, "\tchain link_egress {\n"+
 		"\t\ttype filter hook egress device \"eth1\" priority 0; policy drop;\n"+
 		"\t\t@ll,96,16 0x0806 accept\n"+
-		"\t\t@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,240,32 0x647fff01 @ll,288,16 { 8787, 8788 } accept\n"+
+		"\t\t@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,240,32 0x647fff01 @ll,288,16 8787 accept\n"+
 		"\t\tcounter log prefix \"hkr-link \" group %d drop\n\t}\n}\n", LogGroup)
 	return r.String()
 }
@@ -274,7 +274,7 @@ func HostRuleset() string {
 	return `table inet hkr_host {
 	chain input {
 		type filter hook input priority -10; policy accept;
-		iifname "hkr0" tcp dport { 8787, 8788 } accept
+		iifname "hkr0" tcp dport 8787 accept
 		iifname "hkr0" ct state established,related accept
 		iifname "hkr0" drop
 	}

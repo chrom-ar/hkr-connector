@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/chrom-ar/hkr-connector/internal/identity"
+	"github.com/chrom-ar/hkr-connector/internal/imagecache"
 	"github.com/chrom-ar/hkr-connector/internal/tunnel"
 )
 
@@ -110,9 +111,13 @@ func status(args []string) error {
 func runCmd(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	dir := fs.String("state-dir", defaultStateDir, "where the identity is kept")
+	cacheGB := fs.Int64("image-cache-gb", imagecache.DefaultLimit>>30, "how much of the toolbox image to keep, in GiB")
 	_ = fs.Parse(args)
 	if err := requireRoot(); err != nil {
 		return err
+	}
+	if *cacheGB < 1 {
+		return errors.New("--image-cache-gb must be at least 1")
 	}
 	state, key, err := identity.Load(*dir)
 	if err != nil {
@@ -120,7 +125,13 @@ func runCmd(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return run(ctx, *dir, state, key)
+	return run(ctx, runOptions{stateDir: *dir, imageCache: *cacheGB << 30}, state, key)
+}
+
+// runOptions are the run command's flags.
+type runOptions struct {
+	stateDir   string
+	imageCache int64
 }
 
 // httpClient honours HTTPS_PROXY, for corporate egress.

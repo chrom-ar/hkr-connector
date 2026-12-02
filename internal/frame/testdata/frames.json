@@ -249,5 +249,192 @@
     },
     "body_hex": "",
     "file": "exclusions.bin"
+  },
+  {
+    "name": "http_req_stream",
+    "header": {
+      "t": "http_req",
+      "id": 5,
+      "method": "PUT",
+      "path": "/api/runs/r1/archive/evidence/scan.tar",
+      "headers": [
+        [
+          "Content-Type",
+          "application/x-tar"
+        ]
+      ],
+      "stream": true
+    },
+    "body_hex": "",
+    "file": "http_req_stream.bin"
+  },
+  {
+    "name": "http_body",
+    "header": {
+      "t": "http_body",
+      "id": 5,
+      "seq": 0
+    },
+    "body_hex": "7061727420310a",
+    "file": "http_body.bin"
+  },
+  {
+    "name": "http_body_eof",
+    "header": {
+      "t": "http_body",
+      "id": 5,
+      "seq": 1,
+      "eof": true
+    },
+    "body_hex": "7061727420320a",
+    "file": "http_body_eof.bin"
+  },
+  {
+    "name": "http_window",
+    "header": {
+      "t": "http_window",
+      "id": 5,
+      "bytes": 4194304
+    },
+    "body_hex": "",
+    "file": "http_window.bin"
+  },
+  {
+    "name": "http_cancel",
+    "header": {
+      "t": "http_cancel",
+      "id": 5
+    },
+    "body_hex": "",
+    "file": "http_cancel.bin"
+  },
+  {
+    "name": "host",
+    "header": {
+      "t": "host",
+      "arch": "amd64",
+      "runtime": "docker",
+      "kernel": "6.8.0-49-generic"
+    },
+    "body_hex": "",
+    "file": "host.bin"
+  },
+  {
+    "name": "req_image_have",
+    "header": {
+      "t": "req",
+      "id": 20,
+      "op": "image_have",
+      "args": {
+        "digests": [
+          "sha256:c5b1d63604f273462ef36fadac3182d43ae6a6138731cf594b314835cf1c034f",
+          "sha256:3997bfa39738f279d788e49d0cc743d02a512c8855f798b3ee1c0daf589a6b9a"
+        ]
+      }
+    },
+    "body_hex": "",
+    "file": "req_image_have.bin"
+  },
+  {
+    "name": "res_image_have",
+    "header": {
+      "t": "res",
+      "id": 20,
+      "ok": true,
+      "result": {
+        "missing": [
+          "sha256:3997bfa39738f279d788e49d0cc743d02a512c8855f798b3ee1c0daf589a6b9a"
+        ]
+      }
+    },
+    "body_hex": "",
+    "file": "res_image_have.bin"
+  },
+  {
+    "name": "req_image_blob",
+    "header": {
+      "t": "req",
+      "id": 21,
+      "op": "image_blob",
+      "args": {
+        "digest": "sha256:3997bfa39738f279d788e49d0cc743d02a512c8855f798b3ee1c0daf589a6b9a",
+        "size": 11
+      },
+      "stream": true
+    },
+    "body_hex": "",
+    "file": "req_image_blob.bin"
+  },
+  {
+    "name": "res_digest_mismatch",
+    "header": {
+      "t": "res",
+      "id": 21,
+      "ok": false,
+      "err": "digest_mismatch"
+    },
+    "body_hex": "",
+    "file": "res_digest_mismatch.bin"
+  },
+  {
+    "name": "req_image_load",
+    "header": {
+      "t": "req",
+      "id": 22,
+      "op": "image_load",
+      "args": {
+        "ref": "hkr-runner:2026.12.02",
+        "manifest": "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"sha256:c5b1d63604f273462ef36fadac3182d43ae6a6138731cf594b314835cf1c034f\",\"size\":78},\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"sha256:3997bfa39738f279d788e49d0cc743d02a512c8855f798b3ee1c0daf589a6b9a\",\"size\":11}]}",
+        "digest": "sha256:f8a7c1ee698e5a225b8aee6a92daeea8fa66c91d87d2c92236dc598873b608a7"
+      }
+    },
+    "body_hex": "",
+    "file": "req_image_load.bin"
+  },
+  {
+    "name": "res_image_load",
+    "header": {
+      "t": "res",
+      "id": 22,
+      "ok": true,
+      "result": {
+        "image_id": "sha256:c5b1d63604f273462ef36fadac3182d43ae6a6138731cf594b314835cf1c034f",
+        "digest": "sha256:f8a7c1ee698e5a225b8aee6a92daeea8fa66c91d87d2c92236dc598873b608a7"
+      }
+    },
+    "body_hex": "",
+    "file": "res_image_load.bin"
+  },
+  {
+    "name": "res_missing_blob",
+    "header": {
+      "t": "res",
+      "id": 22,
+      "ok": false,
+      "err": "missing_blob:sha256:3997bfa39738f279d788e49d0cc743d02a512c8855f798b3ee1c0daf589a6b9a"
+    },
+    "body_hex": "",
+    "file": "res_missing_blob.bin"
+  },
+  {
+    "name": "req_provision_v2",
+    "header": {
+      "t": "req",
+      "id": 23,
+      "op": "provision",
+      "args": {
+        "image": "hkr-runner:2026.12.02",
+        "env": [
+          [
+            "HKR_RUN_ID",
+            "r1"
+          ]
+        ],
+        "workdir": "/work",
+        "run_id": "r1"
+      }
+    },
+    "body_hex": "",
+    "file": "req_provision_v2.bin"
   }
 ]
