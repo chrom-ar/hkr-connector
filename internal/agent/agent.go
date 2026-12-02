@@ -1,0 +1,293 @@
+// Package agent answers HKr's requests over the tunnel: it starts the
+// toolbox, fences it, runs commands in it, moves files in and out, and tears
+// it down. A container that cannot be fenced is removed, never left running.
+package agent
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/chrom-ar/hkr-connector/internal/frame"
+	"github.com/chrom-ar/hkr-connector/internal/runtime"
+	"github.com/chrom-ar/hkr-connector/internal/tunnel"
+)
+
+// Runtime is the container engine (package runtime's Engine).
+type Runtime interface {
+	Provision(ctx context.Context, s runtime.Spec) (runtime.Started, error)
+	PID(ctx context.Context, id string) (int, error)
+	Exec(ctx context.Context, id string, s runtime.ExecSpec) (runtime.ExecResult, error)
+	WriteFile(ctx context.Context, id, path string, contents []byte) error
+	CopyIn(ctx context.Context, id, dir string, tarball io.Reader) error
+	CopyOut(ctx context.Context, id, dir string) (io.ReadCloser, error)
+	State(ctx context.Context, id string) (string, error)
+	Stop(ctx context.Context, id string) error
+	Remove(ctx context.Context, id string) error
+	List(ctx context.Context, label, value string) ([]runtime.Container, error)
+}
+
+// Net fences a toolbox (package netplumb, with the boundary) and undoes it.
+type Net interface {
+	Plumb(ctx context.Context, pid int) (netip.Prefix, error)
+	Unplumb(ctx context.Context)
+}
+
+// Agent is the connector's answer to HKr.
+type Agent struct {
+	Runtime     Runtime
+	Net         Net
+	ConnectorID string
+	// OnStarted runs once a toolbox is fenced, e.g. to read its refusals.
+	OnStarted func(pid int, runID string)
+	// OnStopped runs when it is torn down.
+	OnStopped func()
+
+	mu      sync.Mutex
+	runID   string
+	address netip.Prefix
+	scripts atomic.Int64
+}
+
+// RunID is the run the current toolbox serves.
+func (a *Agent) RunID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.runID
+}
+
+// Handle implements tunnel.Handler.
+func (a *Agent) Handle(ctx context.Context, r *tunnel.Request) {
+	id := frame.String(r.Args, "container_id")
+	if id != "" {
+		if err := a.own(ctx, id); err != nil {
+			r.Fail(err.Error())
+			return
+		}
+	}
+	var (
+		result map[string]any
+		body   []byte
+		err    error
+	)
+	switch r.Op {
+	case "provision":
+		result, err = a.provision(ctx, r.Args)
+	case "exec":
+		body, result, err = a.exec(ctx, id, r.Args)
+	case "exec_script":
+		body, result, err = a.execScript(ctx, id, r.Args, r.Body)
+	case "write_file":
+		var contents []byte
+		if contents, err = io.ReadAll(r.Input); err == nil {
+			err = a.Runtime.WriteFile(ctx, id, frame.String(r.Args, "path"), contents)
+		}
+	case "copy_in":
+		err = a.Runtime.CopyIn(ctx, id, frame.String(r.Args, "path"), r.Input)
+	case "copy_out":
+		err = a.copyOut(ctx, r, id)
+	case "stop":
+		err = a.Runtime.Stop(ctx, id)
+	case "cleanup":
+		a.cleanup(ctx, id)
+	case "alive":
+		var state string
+		if state, err = a.Runtime.State(ctx, id); err == nil {
+			result = map[string]any{"state": map[bool]string{true: "running", false: "gone"}[state == "running"]}
+		}
+	case "find_by_run":
+		result, err = a.find(ctx, frame.String(r.Args, "run_id"))
+	case "list":
+		result, err = a.list(ctx)
+	case "addresses":
+		a.mu.Lock()
+		addr := a.address
+		a.mu.Unlock()
+		list := []string{}
+		if addr.IsValid() {
+			list = append(list, addr.Addr().String())
+		}
+		result = map[string]any{"addresses": list}
+	case "image_digest":
+		result = map[string]any{"digest": nil}
+	default:
+		err = fmt.Errorf("unknown operation %q", r.Op)
+	}
+	if err != nil {
+		slog.Error("request failed", "op", r.Op, "error", err)
+		r.Fail(err.Error())
+		return
+	}
+	if result == nil {
+		result = map[string]any{}
+	}
+	r.Respond(result, body)
+}
+
+// own refuses a container this connector did not start: HKr names
+// containers, and nothing it says reaches any other on the host.
+func (a *Agent) own(ctx context.Context, id string) error {
+	list, err := a.Runtime.List(ctx, "hkr.connector", a.ConnectorID)
+	if err != nil {
+		return err
+	}
+	for _, c := range list {
+		if c.ID == id || strings.HasPrefix(c.ID, id) && len(id) >= 12 {
+			return nil
+		}
+	}
+	return fmt.Errorf("container %q is not one this connector started", id)
+}
+
+func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]any, error) {
+	spec := runtime.Spec{
+		Image:       frame.String(args, "image"),
+		Workdir:     frame.String(args, "workdir"),
+		RunID:       frame.String(args, "run_id"),
+		ConnectorID: a.ConnectorID,
+	}
+	if env, ok := args["env"].([]any); ok {
+		for _, kv := range env {
+			if pair, ok := kv.([]any); ok && len(pair) == 2 {
+				k, _ := pair[0].(string)
+				v, _ := pair[1].(string)
+				spec.Env = append(spec.Env, [2]string{k, v})
+			}
+		}
+	}
+	if pull, ok := args["image_pull"].(map[string]any); ok {
+		spec.Pull = &runtime.Pull{
+			Registry: frame.String(pull, "registry"), Username: frame.String(pull, "username"),
+			Password: frame.String(pull, "password"),
+		}
+	}
+
+	started, err := a.Runtime.Provision(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	pid, err := a.Runtime.PID(ctx, started.ID)
+	if err == nil {
+		var addr netip.Prefix
+		if addr, err = a.Net.Plumb(ctx, pid); err == nil {
+			a.mu.Lock()
+			a.runID, a.address = spec.RunID, addr
+			a.mu.Unlock()
+			if a.OnStarted != nil {
+				a.OnStarted(pid, spec.RunID)
+			}
+			return map[string]any{"container_id": started.ID, "digest": started.Digest}, nil
+		}
+	}
+	// Unfenced: it never runs.
+	_ = a.Runtime.Remove(context.WithoutCancel(ctx), started.ID)
+	return nil, fmt.Errorf("could not fence the toolbox: %w", err)
+}
+
+func (a *Agent) exec(ctx context.Context, id string, args map[string]any) ([]byte, map[string]any, error) {
+	var cmd []string
+	if list, ok := args["cmd"].([]any); ok {
+		for _, c := range list {
+			s, _ := c.(string)
+			cmd = append(cmd, s)
+		}
+	}
+	return a.run(ctx, id, cmd, args)
+}
+
+func (a *Agent) execScript(ctx context.Context, id string, args map[string]any, script []byte) ([]byte, map[string]any, error) {
+	path := fmt.Sprintf("/tmp/hkr-script-%d.sh", a.scripts.Add(1))
+	if err := a.Runtime.WriteFile(ctx, id, path, script); err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		_, _ = a.Runtime.Exec(context.WithoutCancel(ctx), id, runtime.ExecSpec{Cmd: []string{"rm", "-f", path}})
+	}()
+	return a.run(ctx, id, []string{"sh", path}, args)
+}
+
+func (a *Agent) run(ctx context.Context, id string, cmd []string, args map[string]any) ([]byte, map[string]any, error) {
+	var env []string
+	if list, ok := args["env"].([]any); ok {
+		for _, kv := range list {
+			if pair, ok := kv.([]any); ok && len(pair) == 2 {
+				env = append(env, fmt.Sprintf("%v=%v", pair[0], pair[1]))
+			}
+		}
+	}
+	res, err := a.Runtime.Exec(ctx, id, runtime.ExecSpec{
+		Cmd: cmd, Workdir: frame.String(args, "workdir"), Env: env,
+		Timeout: time.Duration(frame.Int(args, "timeout_ms")) * time.Millisecond,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return res.Output, map[string]any{"exit_code": res.ExitCode, "duration_ms": res.Duration.Milliseconds()}, nil
+}
+
+func (a *Agent) copyOut(ctx context.Context, r *tunnel.Request, id string) error {
+	tarball, err := a.Runtime.CopyOut(ctx, id, frame.String(r.Args, "path"))
+	if err != nil {
+		return err
+	}
+	defer tarball.Close()
+	buf := make([]byte, 256<<10)
+	for {
+		n, err := tarball.Read(buf)
+		if n > 0 {
+			if cerr := r.Chunk(append([]byte{}, buf[:n]...)); cerr != nil {
+				return cerr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (a *Agent) cleanup(ctx context.Context, id string) {
+	_ = a.Runtime.Remove(ctx, id)
+	a.Net.Unplumb(ctx)
+	a.mu.Lock()
+	a.runID, a.address = "", netip.Prefix{}
+	a.mu.Unlock()
+	if a.OnStopped != nil {
+		a.OnStopped()
+	}
+}
+
+func (a *Agent) find(ctx context.Context, runID string) (map[string]any, error) {
+	list, err := a.Runtime.List(ctx, "hkr.run_id", runID)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range list {
+		if state, _ := a.Runtime.State(ctx, c.ID); state == "running" {
+			return map[string]any{"container_id": c.ID}, nil
+		}
+	}
+	return map[string]any{"container_id": nil}, nil
+}
+
+func (a *Agent) list(ctx context.Context) (map[string]any, error) {
+	list, err := a.Runtime.List(ctx, "hkr.connector", a.ConnectorID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, c := range list {
+		out = append(out, map[string]any{
+			"container_id": c.ID, "run_id": c.RunID, "started_at": c.Created.UTC().Format(time.RFC3339),
+		})
+	}
+	return map[string]any{"containers": out}, nil
+}

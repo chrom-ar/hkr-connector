@@ -1,0 +1,88 @@
+// Package frame is the wire format of a connector's socket to HKr: a 4-byte
+// big-endian header length, a JSON object header with its keys sorted, then
+// the raw body. HKr's codec (Hkr.Connectors.Frame) produces the same bytes
+// for the same frame; testdata holds the vectors both are tested against.
+package frame
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+)
+
+const (
+	// MaxFrame is the most a frame's header and body may hold together.
+	MaxFrame = 1 << 20
+	// MaxHeader is the most its JSON header may hold.
+	MaxHeader = 64 << 10
+)
+
+var (
+	ErrTooLarge  = errors.New("frame: too large")
+	ErrMalformed = errors.New("frame: malformed")
+)
+
+// Header is a frame's JSON object. Numbers decode as float64.
+type Header = map[string]any
+
+// Encode lays out one frame. encoding/json sorts map keys at every level,
+// which is what makes the bytes HKr's.
+func Encode(h Header, body []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(h); err != nil {
+		return nil, fmt.Errorf("frame: header: %w", err)
+	}
+	header := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if len(header) > MaxHeader {
+		return nil, ErrMalformed
+	}
+	if len(header)+len(body) > MaxFrame {
+		return nil, ErrTooLarge
+	}
+	out := make([]byte, 4, 4+len(header)+len(body))
+	binary.BigEndian.PutUint32(out, uint32(len(header)))
+	out = append(out, header...)
+	return append(out, body...), nil
+}
+
+// Decode splits one frame into its header and body.
+func Decode(b []byte) (Header, []byte, error) {
+	if len(b) > MaxFrame+4 {
+		return nil, nil, ErrTooLarge
+	}
+	if len(b) < 4 {
+		return nil, nil, ErrMalformed
+	}
+	n := int(binary.BigEndian.Uint32(b))
+	if n > MaxHeader || n > len(b)-4 {
+		return nil, nil, ErrMalformed
+	}
+	var h Header
+	if err := json.Unmarshal(b[4:4+n], &h); err != nil || h == nil {
+		return nil, nil, ErrMalformed
+	}
+	return h, b[4+n:], nil
+}
+
+// Int reads an integer header field; 0 when absent or not a number.
+func Int(h Header, key string) int64 {
+	switch v := h[key].(type) {
+	case float64:
+		return int64(v)
+	case int:
+		return int64(v)
+	case int64:
+		return v
+	}
+	return 0
+}
+
+// String reads a string header field; "" when absent.
+func String(h Header, key string) string {
+	s, _ := h[key].(string)
+	return s
+}

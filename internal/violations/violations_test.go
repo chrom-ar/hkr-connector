@@ -1,0 +1,139 @@
+package violations
+
+import (
+	"encoding/binary"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/chrom-ar/hkr-connector/internal/boundary"
+	"github.com/chrom-ar/hkr-connector/internal/frame"
+)
+
+func ipv4(dst string, proto byte, port uint16) []byte {
+	p := make([]byte, 28)
+	p[0], p[9] = 0x45, proto
+	d := netip.MustParseAddr(dst).As4()
+	copy(p[16:], d[:])
+	binary.BigEndian.PutUint16(p[22:], port)
+	return p
+}
+
+func TestParsesIPv4AndEthernetFramed(t *testing.T) {
+	e, ok := Parse(ipv4("198.51.100.7", 6, 443))
+	if !ok || e.Addr != netip.MustParseAddr("198.51.100.7") || e.Protocol != "tcp" || e.Port != 443 {
+		t.Fatalf("got %+v %v", e, ok)
+	}
+	frame := append(make([]byte, 12), 0x08, 0x00)
+	e, ok = Parse(append(frame, ipv4("198.51.100.8", 17, 53)...))
+	if !ok || e.Addr != netip.MustParseAddr("198.51.100.8") || e.Protocol != "udp" || e.Port != 53 {
+		t.Fatalf("ethernet-framed: %+v %v", e, ok)
+	}
+}
+
+func TestParsesIPv6(t *testing.T) {
+	p := make([]byte, 44)
+	p[0], p[6] = 0x60, 17
+	d := netip.MustParseAddr("2001:db8::7").As16()
+	copy(p[24:], d[:])
+	binary.BigEndian.PutUint16(p[42:], 123)
+	e, ok := Parse(p)
+	if !ok || e.Addr != netip.MustParseAddr("2001:db8::7") || e.Port != 123 || e.Protocol != "udp" {
+		t.Fatalf("got %+v %v", e, ok)
+	}
+}
+
+func TestGarbageIsIgnored(t *testing.T) {
+	for _, p := range [][]byte{nil, {0x45}, {0x99, 0, 0}} {
+		if _, ok := Parse(p); ok {
+			t.Fatalf("parsed %v", p)
+		}
+	}
+}
+
+func b() boundary.Boundary {
+	return boundary.Boundary{
+		Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")},
+		Excluded: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/32")},
+	}
+}
+
+func TestAggregatesPerDestination(t *testing.T) {
+	a := NewAggregator(10)
+	t0 := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	ev := Event{Addr: netip.MustParseAddr("198.51.100.7"), Protocol: "tcp", Port: 443}
+	a.Add(ev, t0)
+	a.Add(ev, t0.Add(time.Second))
+	a.Add(Event{Addr: netip.MustParseAddr("198.51.100.7"), Protocol: "tcp", Port: 80}, t0)
+
+	items := a.Flush("run1", b())
+	if len(items) != 2 {
+		t.Fatalf("got %d items", len(items))
+	}
+	first := items[0]
+	if first["run_id"] != "run1" || first["address"] != "198.51.100.7" || first["count"] != 2 ||
+		first["reason"] != "address_not_in_scope" || first["port"] != 443 {
+		t.Fatalf("item %v", first)
+	}
+	if len(a.Flush("run1", b())) != 0 {
+		t.Fatal("a flush did not empty the aggregator")
+	}
+}
+
+func TestExcludedReason(t *testing.T) {
+	a := NewAggregator(10)
+	a.Add(Event{Addr: netip.MustParseAddr("10.0.0.9"), Protocol: "tcp", Port: 22}, time.Now())
+	if r := a.Flush("run1", b())[0]["reason"]; r != "excluded" {
+		t.Fatalf("reason %v", r)
+	}
+}
+
+func TestOverflowIsCounted(t *testing.T) {
+	a := NewAggregator(2)
+	now := time.Now()
+	for i := 0; i < 5; i++ {
+		a.Add(Event{Addr: netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}), Protocol: "udp", Port: 1}, now)
+	}
+	items := a.Flush("run1", b())
+	if len(items) != 3 {
+		t.Fatalf("got %d items, want 2 kept and 1 overflow", len(items))
+	}
+	over := items[2]
+	if over["address"] != "*" || over["count"] != 3 {
+		t.Fatalf("overflow %v", over)
+	}
+}
+
+// 10,000 aggregates are well over one frame: they go in pages that fit.
+func TestPagesFitInAFrame(t *testing.T) {
+	a := NewAggregator(10000)
+	now := time.Now()
+	for i := 0; i < 10000; i++ {
+		a.Add(Event{Addr: netip.AddrFrom4([4]byte{198, 51, byte(i >> 8), byte(i)}), Protocol: "tcp", Port: 65535}, now)
+	}
+	items := a.Flush("run-0123456789", b())
+	pages := Pages(items)
+	total := 0
+	for _, p := range pages {
+		list := make([]any, len(p))
+		for i, it := range p {
+			list[i] = it
+		}
+		if _, err := frame.Encode(frame.Header{"t": "violations", "items": list}, nil); err != nil {
+			t.Fatalf("a page of %d does not fit: %v", len(p), err)
+		}
+		total += len(p)
+	}
+	if total != len(items) || len(pages) < 2 {
+		t.Fatalf("%d pages, %d of %d items", len(pages), total, len(items))
+	}
+}
+
+// A page that could not be sent comes back on the next flush.
+func TestRequeuedItemsComeBack(t *testing.T) {
+	a := NewAggregator(10)
+	a.Requeue([]map[string]any{{"address": "198.51.100.7", "count": 3}})
+	if got := a.Flush("run1", b()); len(got) != 1 || got[0]["count"] != 3 {
+		t.Fatalf("got %v", got)
+	}
+}

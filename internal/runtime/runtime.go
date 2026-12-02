@@ -1,0 +1,474 @@
+// Package runtime runs the toolbox container through the host's Docker or
+// Podman, over the Engine API on their unix socket. The container starts
+// with no network and without CAP_NET_ADMIN, under a seccomp profile that
+// refuses the one packet-socket option that would skip the boundary filter;
+// package netplumb gives it its interfaces.
+package runtime
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"strings"
+	"time"
+)
+
+const (
+	// MaxOutput is the most of an exec's output HKr gets, as from Fargate.
+	MaxOutput = 8 << 20
+	// Truncated marks output cut at MaxOutput.
+	Truncated = "\n[hkr: output truncated]"
+	// LinkHost is how the toolbox reaches the connector's listeners.
+	LinkHost   = "hkr.link:100.127.255.1"
+	apiVersion = "v1.41"
+)
+
+// ErrNoRuntime: neither Docker nor Podman answers.
+var ErrNoRuntime = errors.New("no container runtime: install Docker or Podman (part 2 of the connector bundles one)")
+
+//go:embed seccomp_default.json
+var seccompDefault []byte
+
+// Engine is one Docker or Podman Engine API.
+type Engine struct {
+	base   string
+	client *http.Client
+	Socket string
+}
+
+// Detect finds the host's Docker or Podman.
+func Detect() (*Engine, error) {
+	candidates := []string{"/var/run/docker.sock"}
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		candidates = append(candidates, path.Join(dir, "podman/podman.sock"))
+	}
+	candidates = append(candidates, "/run/podman/podman.sock")
+
+	for _, sock := range candidates {
+		if _, err := os.Stat(sock); err != nil {
+			continue
+		}
+		e := onSocket(sock)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := e.ping(ctx)
+		cancel()
+		if err == nil {
+			return e, nil
+		}
+	}
+	return nil, ErrNoRuntime
+}
+
+func onSocket(sock string) *Engine {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		},
+	}
+	return &Engine{base: "http://engine/" + apiVersion, client: &http.Client{Transport: transport}, Socket: sock}
+}
+
+func (e *Engine) ping(ctx context.Context) error {
+	resp, err := e.do(ctx, http.MethodGet, "/_ping", nil, nil, nil)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// Pull is a registry login for one image.
+type Pull struct {
+	Registry, Username, Password string
+}
+
+// Spec is what HKr's `provision` asks for.
+type Spec struct {
+	Image       string
+	Pull        *Pull
+	Env         [][2]string
+	Workdir     string
+	RunID       string
+	ConnectorID string
+}
+
+// Started is the container HKr will drive.
+type Started struct {
+	ID, Digest string
+}
+
+// Provision pulls the image, creates the container with no network, and
+// starts it. The runner's entrypoint waits for HKr before the agent works.
+func (e *Engine) Provision(ctx context.Context, s Spec) (Started, error) {
+	if err := e.pull(ctx, s.Image, s.Pull); err != nil {
+		return Started{}, err
+	}
+	env := make([]string, 0, len(s.Env))
+	for _, kv := range s.Env {
+		env = append(env, kv[0]+"="+kv[1])
+	}
+	body := map[string]any{
+		"Image":      s.Image,
+		"Env":        env,
+		"WorkingDir": s.Workdir,
+		"Labels":     map[string]string{"hkr.run_id": s.RunID, "hkr.connector": s.ConnectorID},
+		"HostConfig": map[string]any{
+			"NetworkMode": "none",
+			"CapDrop":     []string{"ALL"},
+			// The runner's set, less NET_ADMIN: the agent cannot touch the
+			// rules that fence it. NET_RAW for scanning and L2 work.
+			"CapAdd":      []string{"NET_RAW", "CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "KILL"},
+			"SecurityOpt": []string{"seccomp=" + string(Seccomp()), "no-new-privileges"},
+			"ExtraHosts":  []string{LinkHost},
+			"Init":        true,
+		},
+	}
+	var created struct{ Id string }
+	if err := e.json(ctx, http.MethodPost, "/containers/create?name=hkr-"+url.QueryEscape(s.RunID), body, &created); err != nil {
+		return Started{}, fmt.Errorf("create: %w", err)
+	}
+	resp, err := e.do(ctx, http.MethodPost, "/containers/"+created.Id+"/start", nil, nil, nil)
+	if err != nil {
+		return Started{}, fmt.Errorf("start: %w", err)
+	}
+	resp.Body.Close()
+	return Started{ID: created.Id, Digest: e.digest(ctx, s.Image)}, nil
+}
+
+func (e *Engine) pull(ctx context.Context, image string, p *Pull) error {
+	ref, tag := image, "latest"
+	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
+		ref, tag = image[:i], image[i+1:]
+	}
+	header := http.Header{}
+	if p != nil {
+		auth, _ := json.Marshal(map[string]string{"username": p.Username, "password": p.Password, "serveraddress": p.Registry})
+		header.Set("X-Registry-Auth", base64.URLEncoding.EncodeToString(auth))
+	}
+	q := url.Values{"fromImage": {ref}, "tag": {tag}}
+	resp, err := e.do(ctx, http.MethodPost, "/images/create?"+q.Encode(), header, nil, nil)
+	if err != nil {
+		return fmt.Errorf("pull %s: %w", image, err)
+	}
+	defer resp.Body.Close()
+	// The pull streams progress; an error arrives in the stream.
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var msg struct{ Error string }
+		if err := dec.Decode(&msg); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if msg.Error != "" {
+			return fmt.Errorf("pull %s: %s", image, msg.Error)
+		}
+	}
+}
+
+func (e *Engine) digest(ctx context.Context, image string) string {
+	var img struct{ RepoDigests []string }
+	if err := e.json(ctx, http.MethodGet, "/images/"+url.PathEscape(image)+"/json", nil, &img); err != nil {
+		return ""
+	}
+	for _, d := range img.RepoDigests {
+		if i := strings.Index(d, "@"); i >= 0 {
+			return d[i+1:]
+		}
+	}
+	return ""
+}
+
+// ExecSpec is one command.
+type ExecSpec struct {
+	Cmd     []string
+	Workdir string
+	Env     []string
+	Timeout time.Duration
+}
+
+// ExecResult is its output, stdout and stderr combined, and exit code.
+type ExecResult struct {
+	Output   []byte
+	ExitCode int
+	Duration time.Duration
+}
+
+// Exec runs a command in the container and waits for it.
+func (e *Engine) Exec(ctx context.Context, id string, s ExecSpec) (ExecResult, error) {
+	if s.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.Timeout)
+		defer cancel()
+	}
+	started := time.Now()
+	var created struct{ Id string }
+	body := map[string]any{"Cmd": s.Cmd, "AttachStdout": true, "AttachStderr": true, "WorkingDir": s.Workdir, "Env": s.Env}
+	if err := e.json(ctx, http.MethodPost, "/containers/"+id+"/exec", body, &created); err != nil {
+		return ExecResult{}, fmt.Errorf("exec: %w", err)
+	}
+	raw, _ := json.Marshal(map[string]any{"Detach": false, "Tty": false})
+	resp, err := e.do(ctx, http.MethodPost, "/exec/"+created.Id+"/start", jsonHeader(), bytes.NewReader(raw), nil)
+	if err != nil {
+		return ExecResult{}, fmt.Errorf("exec: %w", err)
+	}
+	output, err := demux(resp.Body, MaxOutput)
+	resp.Body.Close()
+	if err != nil {
+		return ExecResult{}, err
+	}
+	var state struct{ ExitCode int }
+	if err := e.json(ctx, http.MethodGet, "/exec/"+created.Id+"/json", nil, &state); err != nil {
+		return ExecResult{}, err
+	}
+	return ExecResult{Output: output, ExitCode: state.ExitCode, Duration: time.Since(started)}, nil
+}
+
+// demux reads Docker's multiplexed stream (8-byte frame headers), keeping
+// at most max bytes and marking the cut.
+func demux(r io.Reader, max int) ([]byte, error) {
+	var out bytes.Buffer
+	cut := false
+	header := make([]byte, 8)
+	for {
+		if _, err := io.ReadFull(r, header); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+			return nil, err
+		}
+		n := int64(binary.BigEndian.Uint32(header[4:]))
+		room := int64(max - out.Len())
+		if room > 0 {
+			if _, err := io.CopyN(&out, r, min(n, room)); err != nil {
+				return nil, err
+			}
+			n -= min(n, room)
+		}
+		if n > 0 {
+			cut = true
+			if _, err := io.CopyN(io.Discard, r, n); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if cut {
+		out.WriteString(Truncated)
+	}
+	return out.Bytes(), nil
+}
+
+// WriteFile puts contents at path as a one-file tar: never a shell.
+func (e *Engine) WriteFile(ctx context.Context, id, file string, contents []byte) error {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: path.Base(file), Mode: 0o644, Size: int64(len(contents)), ModTime: time.Now()}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(contents); err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return e.CopyIn(ctx, id, path.Dir(file), &buf)
+}
+
+// CopyIn unpacks a tar stream into dir.
+func (e *Engine) CopyIn(ctx context.Context, id, dir string, tarball io.Reader) error {
+	h := http.Header{"Content-Type": {"application/x-tar"}}
+	resp, err := e.do(ctx, http.MethodPut, "/containers/"+id+"/archive?path="+url.QueryEscape(dir), h, tarball, nil)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// CopyOut streams dir out as tar; the caller closes it.
+func (e *Engine) CopyOut(ctx context.Context, id, dir string) (io.ReadCloser, error) {
+	resp, err := e.do(ctx, http.MethodGet, "/containers/"+id+"/archive?path="+url.QueryEscape(dir), nil, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// State is "running", "stopped" or "gone".
+func (e *Engine) State(ctx context.Context, id string) (string, error) {
+	var c struct{ State struct{ Running bool } }
+	err := e.json(ctx, http.MethodGet, "/containers/"+id+"/json", nil, &c)
+	var se *statusError
+	switch {
+	case errors.As(err, &se) && se.code == http.StatusNotFound:
+		return "gone", nil
+	case err != nil:
+		return "", err
+	case c.State.Running:
+		return "running", nil
+	}
+	return "stopped", nil
+}
+
+// Stop stops the container, giving it 10 s.
+func (e *Engine) Stop(ctx context.Context, id string) error {
+	resp, err := e.do(ctx, http.MethodPost, "/containers/"+id+"/stop?t=10", nil, nil, map[int]bool{304: true, 404: true})
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// Remove deletes the container and its anonymous volumes.
+func (e *Engine) Remove(ctx context.Context, id string) error {
+	resp, err := e.do(ctx, http.MethodDelete, "/containers/"+id+"?force=1&v=1", nil, nil, map[int]bool{404: true})
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// Container is one the connector runs.
+type Container struct {
+	ID, RunID string
+	Created   time.Time
+	PID       int
+}
+
+// List returns the containers labelled with label=value.
+func (e *Engine) List(ctx context.Context, label, value string) ([]Container, error) {
+	filters, _ := json.Marshal(map[string][]string{"label": {label + "=" + value}})
+	var list []struct {
+		Id      string
+		Created int64
+		Labels  map[string]string
+	}
+	if err := e.json(ctx, http.MethodGet, "/containers/json?all=1&filters="+url.QueryEscape(string(filters)), nil, &list); err != nil {
+		return nil, err
+	}
+	out := make([]Container, 0, len(list))
+	for _, c := range list {
+		out = append(out, Container{ID: c.Id, RunID: c.Labels["hkr.run_id"], Created: time.Unix(c.Created, 0)})
+	}
+	return out, nil
+}
+
+// PID is the container's init process, whose netns netplumb fills.
+func (e *Engine) PID(ctx context.Context, id string) (int, error) {
+	var c struct{ State struct{ Pid int } }
+	if err := e.json(ctx, http.MethodGet, "/containers/"+id+"/json", nil, &c); err != nil {
+		return 0, err
+	}
+	if c.State.Pid == 0 {
+		return 0, errors.New("the container is not running")
+	}
+	return c.State.Pid, nil
+}
+
+type statusError struct {
+	code int
+	body string
+}
+
+func (e *statusError) Error() string { return fmt.Sprintf("engine answered %d: %s", e.code, e.body) }
+
+func (e *Engine) do(ctx context.Context, method, p string, header http.Header, body io.Reader, ok map[int]bool) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, e.base+p, body)
+	if err != nil {
+		return nil, err
+	}
+	for k, vs := range header {
+		req.Header[k] = vs
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 && !ok[resp.StatusCode] {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, &statusError{resp.StatusCode, strings.TrimSpace(string(raw))}
+	}
+	return resp, nil
+}
+
+func (e *Engine) json(ctx context.Context, method, p string, in, out any) error {
+	var body io.Reader
+	var header http.Header
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body, header = bytes.NewReader(raw), jsonHeader()
+	}
+	resp, err := e.do(ctx, method, p, header, body, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func jsonHeader() http.Header { return http.Header{"Content-Type": {"application/json"}} }
+
+// Seccomp is moby's default profile (v27.5.1, Apache-2.0) with two holes in
+// the boundary closed: setsockopt is allowed only when it is not
+// SOL_PACKET/PACKET_QDISC_BYPASS, and socket() refuses AF_XDP. Both send
+// frames past the egress hook netplumb filters on.
+func Seccomp() []byte {
+	var profile map[string]any
+	if err := json.Unmarshal(seccompDefault, &profile); err != nil {
+		panic(err)
+	}
+	syscalls, _ := profile["syscalls"].([]any)
+	for _, s := range syscalls {
+		rule := s.(map[string]any)
+		names, _ := rule["names"].([]any)
+		kept := names[:0]
+		for _, n := range names {
+			if n != "setsockopt" && n != "socket" {
+				kept = append(kept, n)
+			}
+		}
+		rule["names"] = kept
+	}
+	// socket(): every family below AF_VSOCK (40), as moby allows, and none of
+	// 40-44, which takes AF_XDP (44): its sockets transmit straight to the
+	// device, past the egress hook. Families above 44 stay allowed.
+	const afVsock, afXDP = 40, 44
+	syscalls = append(syscalls,
+		map[string]any{"names": []string{"socket"}, "action": "SCMP_ACT_ALLOW",
+			"args": []any{map[string]any{"index": 0, "value": afVsock, "op": "SCMP_CMP_LT"}}},
+		map[string]any{"names": []string{"socket"}, "action": "SCMP_ACT_ALLOW",
+			"args": []any{map[string]any{"index": 0, "value": afXDP, "op": "SCMP_CMP_GT"}}},
+	)
+	const solPacket, qdiscBypass = 263, 20
+	for _, arg := range []map[string]any{
+		{"index": 1, "value": solPacket, "op": "SCMP_CMP_NE"},
+		{"index": 2, "value": qdiscBypass, "op": "SCMP_CMP_NE"},
+	} {
+		syscalls = append(syscalls, map[string]any{
+			"names": []string{"setsockopt"}, "action": "SCMP_ACT_ALLOW", "args": []any{arg},
+		})
+	}
+	profile["syscalls"] = syscalls
+	out, _ := json.Marshal(profile)
+	return out
+}

@@ -1,0 +1,129 @@
+// Command hkr-connector lets HKr test a network from the inside. It is
+// enrolled once with a token from HKr, then runs: one outbound connection to
+// HKr on 443, a toolbox container fenced to the boundary it reports, and
+// nothing else. See README.md and docs/security.md.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/chrom-ar/hkr-connector/internal/identity"
+	"github.com/chrom-ar/hkr-connector/internal/tunnel"
+)
+
+// Version is set at build time.
+var Version = "dev"
+
+const defaultStateDir = "/var/lib/hkr-connector"
+
+func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	if len(os.Args) < 2 {
+		usage()
+	}
+	var err error
+	switch os.Args[1] {
+	case "enroll":
+		err = enroll(os.Args[2:])
+	case "run":
+		err = runCmd(os.Args[2:])
+	case "status":
+		err = status(os.Args[2:])
+	case "version":
+		fmt.Println(Version)
+	default:
+		usage()
+	}
+	switch {
+	case errors.Is(err, tunnel.ErrRevoked):
+		fmt.Fprintln(os.Stderr, "connector revoked in HKr; enroll again to use this machine")
+		os.Exit(3)
+	case errors.Is(err, tunnel.ErrSuperseded):
+		fmt.Fprintln(os.Stderr, "another connector took over this network")
+		os.Exit(4)
+	case err != nil:
+		fmt.Fprintln(os.Stderr, "hkr-connector:", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `usage:
+  hkr-connector enroll --url https://app.hkr.chrom.ar --token TOKEN
+  hkr-connector run
+  hkr-connector status
+  hkr-connector version`)
+	os.Exit(2)
+}
+
+func requireRoot() error {
+	if os.Geteuid() != 0 {
+		return errors.New("run it as root: it creates the toolbox's network and fences it")
+	}
+	return nil
+}
+
+func enroll(args []string) error {
+	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
+	url := fs.String("url", "", "HKr's address")
+	token := fs.String("token", "", "the one-time token HKr showed")
+	dir := fs.String("state-dir", defaultStateDir, "where the identity is kept")
+	_ = fs.Parse(args)
+	if *url == "" || *token == "" {
+		return errors.New("--url and --token are required")
+	}
+	if err := requireRoot(); err != nil {
+		return err
+	}
+	host, _ := os.Hostname()
+	state, err := identity.Enroll(*url, *token, host, Version, *dir, httpClient())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("enrolled as %s for %s (%s). Start it with: hkr-connector run\n",
+		state.ConnectorID, state.Engagement.Name, state.Engagement.RootDomain)
+	return nil
+}
+
+func status(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	dir := fs.String("state-dir", defaultStateDir, "where the identity is kept")
+	_ = fs.Parse(args)
+	state, _, err := identity.Load(*dir)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("connector %s\nnetwork   %s (%s)\nHKr key   %s…\nsocket    %s\n",
+		state.ConnectorID, state.Engagement.Name, state.Engagement.RootDomain, state.Fingerprint(), state.SocketURL)
+	return nil
+}
+
+func runCmd(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	dir := fs.String("state-dir", defaultStateDir, "where the identity is kept")
+	_ = fs.Parse(args)
+	if err := requireRoot(); err != nil {
+		return err
+	}
+	state, key, err := identity.Load(*dir)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return run(ctx, state, key)
+}
+
+// httpClient honours HTTPS_PROXY, for corporate egress.
+func httpClient() *http.Client {
+	return &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
+}

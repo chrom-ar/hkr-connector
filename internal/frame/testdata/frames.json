@@ -1,0 +1,49 @@
+[
+  {
+    "name": "req_exec",
+    "header": {
+      "t": "req",
+      "id": 7,
+      "op": "exec",
+      "args": {
+        "cmd": [
+          "id"
+        ],
+        "timeout_ms": 5000
+      }
+    },
+    "body_hex": "0102",
+    "file": "req_exec.bin"
+  },
+  {
+    "name": "ping",
+    "header": {
+      "t": "ping",
+      "id": 1
+    },
+    "body_hex": "",
+    "file": "ping.bin"
+  },
+  {
+    "name": "chunk_eof",
+    "header": {
+      "t": "chunk",
+      "id": 42,
+      "seq": 3,
+      "eof": true
+    },
+    "body_hex": "7461696c206279746573",
+    "file": "chunk_eof.bin"
+  },
+  {
+    "name": "hello",
+    "header": {
+      "t": "hello",
+      "connector_id": "c0nnect0r1",
+      "client_nonce": "abababababababababababababababababababababababababababababababab",
+      "version": "0.1.0"
+    },
+    "body_hex": "",
+    "file": "hello.bin"
+  }
+]

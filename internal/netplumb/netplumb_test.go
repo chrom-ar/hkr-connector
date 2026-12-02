@@ -1,0 +1,133 @@
+package netplumb
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"strings"
+	"testing"
+
+	"github.com/chrom-ar/hkr-connector/internal/boundary"
+)
+
+type fakeProber map[netip.Addr]bool
+
+func (f fakeProber) Answers(_ context.Context, a netip.Addr) (bool, error) { return f[a], nil }
+
+func addr(s string) netip.Addr { return netip.MustParseAddr(s) }
+
+func TestPicksFreeAddress(t *testing.T) {
+	seg := netip.MustParsePrefix("10.0.0.0/24")
+	got, err := PickAddress(context.Background(), seg, addr("10.0.0.23"), addr("10.0.0.1"), fakeProber{})
+	if err != nil || got != addr("10.0.0.254") {
+		t.Fatalf("got %v %v, want the top of the segment", got, err)
+	}
+}
+
+func TestSkipsAnsweringAddress(t *testing.T) {
+	seg := netip.MustParsePrefix("10.0.0.0/24")
+	taken := fakeProber{addr("10.0.0.254"): true, addr("10.0.0.253"): true}
+	got, err := PickAddress(context.Background(), seg, addr("10.0.0.23"), addr("10.0.0.1"), taken)
+	if err != nil || got != addr("10.0.0.252") {
+		t.Fatalf("got %v %v: an address that answered ARP was not skipped", got, err)
+	}
+}
+
+func TestSkipsTheHostAndTheGateway(t *testing.T) {
+	seg := netip.MustParsePrefix("10.0.0.0/24")
+	got, _ := PickAddress(context.Background(), seg, addr("10.0.0.254"), addr("10.0.0.253"), fakeProber{})
+	if got != addr("10.0.0.252") {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestGivesUpWithNoFreeAddress(t *testing.T) {
+	seg := netip.MustParsePrefix("10.0.0.0/24")
+	all := fakeProber{}
+	for a := addr("10.0.0.1"); seg.Contains(a); a = a.Next() {
+		all[a] = true
+	}
+	if _, err := PickAddress(context.Background(), seg, addr("10.0.0.23"), addr("10.0.0.1"), all); !errors.Is(err, ErrNoFreeAddress) {
+		t.Fatalf("want ErrNoFreeAddress, got %v", err)
+	}
+}
+
+func TestRulesetFencesTheBoundary(t *testing.T) {
+	b := boundary.Boundary{
+		Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("fd12::/64")},
+		Excluded: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/32")},
+	}
+	rules := Ruleset(b, "eth0")
+
+	for _, want := range []string{
+		"table inet hkr",
+		"type filter hook output priority 0; policy drop;",
+		`oif "lo" accept`,
+		"ip daddr 100.127.255.1 tcp dport { 8787, 8788 } accept",
+		"elements = { 10.0.0.0/24 }",
+		"elements = { 10.0.0.9/32 }",
+		"elements = { fd12::/64 }",
+		"ip daddr @excluded4 log prefix \"hkr-excluded \" group 77 drop",
+		"ip daddr @boundary4 accept",
+		"ip6 daddr @boundary6 accept",
+		`log prefix "hkr-drop " group 77 drop`,
+		"table netdev hkr_l2",
+		`type filter hook egress device "eth0" priority 0; policy drop;`,
+		"@ll,96,16 { 0x0806, 0x88cc } counter accept",
+		`@ll,96,16 0x0800 @ll,240,32 { 0x0a000009-0x0a000009 } log prefix "hkr-l2 " group 77 drop`,
+		"@ll,96,16 0x0800 @ll,240,32 { 0x0a000000-0x0a0000ff, 0xe0000000-0xe00000ff",
+		`log prefix "hkr-l2 " group 77 drop`,
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("ruleset lacks %q:\n%s", want, rules)
+		}
+	}
+	// Excluded before allowed, or the segment's accept would let it through.
+	if strings.Index(rules, "@excluded4 log") > strings.Index(rules, "@boundary4 accept") {
+		t.Fatal("the exclusion is checked after the boundary accepts")
+	}
+}
+
+func TestRulesetWithNoIPv6SegmentStillParsesAsEmptySets(t *testing.T) {
+	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
+	rules := Ruleset(b, "eth0")
+	if strings.Contains(rules, "elements = {  }") || strings.Contains(rules, "elements = { }") {
+		t.Fatalf("an empty element list nft refuses:\n%s", rules)
+	}
+}
+
+func TestTheLinkCarriesOnlyTheConnectorsPorts(t *testing.T) {
+	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
+	rules := Ruleset(b, "eth0")
+	for _, want := range []string{
+		`oifname "eth1" ip daddr 100.127.255.1 tcp dport { 8787, 8788 } accept`,
+		`oifname "eth1" log prefix "hkr-drop " group 77 drop`,
+		`oifname "eth0" ip daddr @boundary4 accept`,
+		`type filter hook egress device "eth1" priority 0; policy drop;`,
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,240,32 0x647fff01 @ll,288,16 { 8787, 8788 } accept",
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("ruleset lacks %q:\n%s", want, rules)
+		}
+	}
+	if strings.Index(rules, `oifname "eth1" log`) > strings.Index(rules, `oifname "eth0" ip daddr @boundary4 accept`) {
+		t.Fatal("the link is fenced after the boundary accepts")
+	}
+}
+
+func TestTheHostAcceptsOnlyTheListenersFromTheLink(t *testing.T) {
+	rules := HostRuleset()
+	for _, want := range []string{
+		"table inet hkr_host",
+		`iifname "hkr0" tcp dport { 8787, 8788 } accept`,
+		`iifname "hkr0" ct state established,related accept`,
+		`iifname "hkr0" drop`,
+		"type filter hook forward priority -10; policy accept;",
+		`iifname "hkr0" drop`,
+		`oifname "hkr0" drop`,
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("host ruleset lacks %q:\n%s", want, rules)
+		}
+	}
+}

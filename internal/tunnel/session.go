@@ -1,0 +1,344 @@
+package tunnel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+
+	"github.com/coder/websocket"
+
+	"github.com/chrom-ar/hkr-connector/internal/frame"
+)
+
+const (
+	// Window is how far a stream may run ahead of what the other side has
+	// consumed, in bytes. HKr uses the same.
+	Window = 4 << 20
+	// MaxChunk keeps a chunk's frame, header included, under frame.MaxFrame.
+	MaxChunk = frame.MaxFrame - 4096
+)
+
+var errClosed = errors.New("tunnel: session closed")
+
+// Session is one authenticated socket to HKr. Pings and pongs go out ahead
+// of everything else, so a long stream never starves the heartbeat.
+type Session struct {
+	ws      *websocket.Conn
+	handler Handler
+	prio    chan []byte
+	normal  chan []byte
+	done    chan struct{}
+	once    sync.Once
+
+	mu       sync.Mutex
+	requests map[int64]*Request // HKr's ids
+	nextID   int64              // ours: http and tcp
+	https    map[int64]*httpCall
+	tcps     map[int64]*tcpConn
+}
+
+func newSession(ws *websocket.Conn, h Handler) *Session {
+	return &Session{
+		ws: ws, handler: h,
+		prio: make(chan []byte, 16), normal: make(chan []byte, 64),
+		done:     make(chan struct{}),
+		requests: map[int64]*Request{}, https: map[int64]*httpCall{}, tcps: map[int64]*tcpConn{},
+	}
+}
+
+func (s *Session) close() {
+	s.once.Do(func() {
+		close(s.done)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, r := range s.requests {
+			r.abort()
+		}
+		for _, h := range s.https {
+			h.fail(errClosed)
+		}
+		for _, t := range s.tcps {
+			t.remoteClose()
+		}
+	})
+}
+
+// Send queues a frame of the connector's own: violations, the boundary.
+func (s *Session) Send(h frame.Header, body []byte) error {
+	return s.send(s.normal, h, body)
+}
+
+func (s *Session) send(ch chan []byte, h frame.Header, body []byte) error {
+	b, err := frame.Encode(h, body)
+	if err != nil {
+		return err
+	}
+	select {
+	case ch <- b:
+		return nil
+	case <-s.done:
+		return errClosed
+	}
+}
+
+func (s *Session) writer(ctx context.Context) error {
+	for {
+		var b []byte
+		select {
+		case b = <-s.prio:
+		default:
+			select {
+			case b = <-s.prio:
+			case b = <-s.normal:
+			case <-s.done:
+				return errClosed
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if err := s.ws.Write(ctx, websocket.MessageBinary, b); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Session) dispatch(ctx context.Context, h frame.Header, body []byte) {
+	id := frame.Int(h, "id")
+	switch frame.String(h, "t") {
+	case "ping":
+		_ = s.send(s.prio, frame.Header{"t": "pong", "id": id}, nil)
+	case "pong":
+	case "req":
+		r := newRequest(s, id, h, body)
+		s.mu.Lock()
+		s.requests[id] = r
+		s.mu.Unlock()
+		go func() {
+			s.handler.Handle(ctx, r)
+			r.finish()
+		}()
+	case "chunk":
+		if r := s.request(id); r != nil {
+			r.input.push(body, h["eof"] == true)
+		}
+	case "window":
+		if r := s.request(id); r != nil {
+			r.grant(int(frame.Int(h, "bytes")))
+		}
+	case "cancel":
+		if r := s.request(id); r != nil {
+			r.abort()
+		}
+	case "http_res", "http_chunk":
+		s.mu.Lock()
+		call := s.https[id]
+		s.mu.Unlock()
+		if call != nil {
+			call.receive(h, body)
+		}
+	case "tcp_open", "tcp_data", "tcp_window", "tcp_close":
+		sid := frame.Int(h, "sid")
+		s.mu.Lock()
+		t := s.tcps[sid]
+		s.mu.Unlock()
+		if t != nil {
+			t.receive(h, body)
+		}
+	}
+}
+
+func (s *Session) request(id int64) *Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.requests[id]
+}
+
+func (s *Session) forget(id int64) {
+	s.mu.Lock()
+	delete(s.requests, id)
+	s.mu.Unlock()
+}
+
+func (s *Session) ownID() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextID++
+	return s.nextID
+}
+
+// Request is one call from HKr. A handler answers it once, with Respond or
+// Fail; a streaming answer sends Chunks first. A `stream` request's data
+// arrives on Input.
+type Request struct {
+	Op    string
+	Args  map[string]any
+	Body  []byte
+	Input io.Reader
+
+	s       *Session
+	id      int64
+	input   *inbox
+	mu      sync.Mutex
+	cond    *sync.Cond
+	credit  int
+	seq     int64
+	aborted bool
+	replied bool
+}
+
+func newRequest(s *Session, id int64, h frame.Header, body []byte) *Request {
+	args, _ := h["args"].(map[string]any)
+	if args == nil {
+		args = map[string]any{}
+	}
+	r := &Request{Op: frame.String(h, "op"), Args: args, Body: body, s: s, id: id, credit: Window}
+	r.cond = sync.NewCond(&r.mu)
+	r.input = newInbox(func(n int) {
+		_ = s.send(s.normal, frame.Header{"t": "window", "id": id, "bytes": n}, nil)
+	})
+	if h["stream"] == true {
+		r.Input = r.input
+	} else {
+		r.input.push(nil, true)
+		r.Input = r.input
+	}
+	return r
+}
+
+// Chunk sends part of a streamed answer, waiting for window as needed.
+func (r *Request) Chunk(data []byte) error {
+	for len(data) > 0 {
+		r.mu.Lock()
+		for r.credit <= 0 && !r.aborted {
+			r.cond.Wait()
+		}
+		if r.aborted {
+			r.mu.Unlock()
+			return errClosed
+		}
+		n := min(len(data), r.credit, MaxChunk)
+		r.credit -= n
+		seq := r.seq
+		r.seq++
+		r.mu.Unlock()
+
+		if err := r.s.send(r.s.normal, frame.Header{"t": "chunk", "id": r.id, "seq": seq}, data[:n]); err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+func (r *Request) grant(n int) {
+	r.mu.Lock()
+	r.credit += n
+	r.mu.Unlock()
+	r.cond.Broadcast()
+}
+
+func (r *Request) abort() {
+	r.mu.Lock()
+	r.aborted = true
+	r.mu.Unlock()
+	r.cond.Broadcast()
+	r.input.push(nil, true)
+}
+
+// inlineBody is the most of an answer sent inside its res frame; anything
+// larger streams ahead of it as chunks, within the window.
+const inlineBody = 256 << 10
+
+// Respond answers the request.
+func (r *Request) Respond(result map[string]any, body []byte) {
+	if len(body) > inlineBody {
+		if err := r.Chunk(body); err != nil {
+			r.Fail("could not send the answer: " + err.Error())
+			return
+		}
+		body = nil
+	}
+	r.reply(frame.Header{"t": "res", "id": r.id, "ok": true, "result": result}, body)
+}
+
+// Fail answers the request with an error HKr shows as the cause.
+func (r *Request) Fail(message string) {
+	r.reply(frame.Header{"t": "res", "id": r.id, "ok": false, "err": message}, nil)
+}
+
+// reply sends the one answer; a header that cannot be framed still gets a
+// failure through, so HKr is never left waiting.
+func (r *Request) reply(h frame.Header, body []byte) {
+	r.mu.Lock()
+	if r.replied {
+		r.mu.Unlock()
+		return
+	}
+	r.replied = true
+	r.mu.Unlock()
+	if err := r.s.send(r.s.normal, h, body); err != nil && !errors.Is(err, errClosed) {
+		_ = r.s.send(r.s.normal, frame.Header{"t": "res", "id": r.id, "ok": false,
+			"err": fmt.Sprintf("answer could not be sent: %v", err)}, nil)
+	}
+}
+
+func (r *Request) finish() {
+	r.mu.Lock()
+	replied := r.replied
+	r.mu.Unlock()
+	if !replied {
+		r.Fail("the connector did not answer")
+	}
+	r.s.forget(r.id)
+}
+
+// inbox is an io.Reader over chunks pushed as they arrive; every chunk read
+// through is granted back as window.
+type inbox struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	chunks [][]byte
+	eof    bool
+	grant  func(int)
+}
+
+func newInbox(grant func(int)) *inbox {
+	in := &inbox{grant: grant}
+	in.cond = sync.NewCond(&in.mu)
+	return in
+}
+
+func (in *inbox) push(b []byte, eof bool) {
+	in.mu.Lock()
+	if len(b) > 0 {
+		in.chunks = append(in.chunks, b)
+	}
+	in.eof = in.eof || eof
+	in.mu.Unlock()
+	in.cond.Broadcast()
+}
+
+func (in *inbox) Read(p []byte) (int, error) {
+	in.mu.Lock()
+	for len(in.chunks) == 0 && !in.eof {
+		in.cond.Wait()
+	}
+	if len(in.chunks) == 0 {
+		in.mu.Unlock()
+		return 0, io.EOF
+	}
+	n := copy(p, in.chunks[0])
+	whole := n == len(in.chunks[0])
+	if whole {
+		in.chunks = in.chunks[1:]
+	} else {
+		in.chunks[0] = in.chunks[0][n:]
+	}
+	in.mu.Unlock()
+	if n > 0 {
+		in.grant(n)
+	}
+	return n, nil
+}
