@@ -7,6 +7,7 @@ package identity
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hkdf"
@@ -26,6 +27,7 @@ import (
 	"strings"
 )
 
+// The files Enroll writes in the state directory.
 const (
 	KeyFile   = "key"
 	StateFile = "connector.json"
@@ -54,7 +56,7 @@ func (s State) Fingerprint() string {
 }
 
 // Enroll trades a one-time token for an identity and writes it to dir.
-func Enroll(baseURL, token, hostname, ver, dir string, client *http.Client) (State, error) {
+func Enroll(ctx context.Context, baseURL, token, hostname, ver, dir string, client *http.Client) (State, error) {
 	if err := secure(baseURL); err != nil {
 		return State{}, err
 	}
@@ -68,11 +70,16 @@ func Enroll(baseURL, token, hostname, ver, dir string, client *http.Client) (Sta
 		"hostname":   hostname,
 		"version":    ver,
 	})
-	resp, err := client.Post(strings.TrimRight(baseURL, "/")+"/api/connector/v1/enroll", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/connector/v1/enroll", bytes.NewReader(body))
 	if err != nil {
 		return State{}, fmt.Errorf("enroll: %w", err)
 	}
-	defer resp.Body.Close()
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return State{}, fmt.Errorf("enroll: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusCreated {
 		return State{}, fmt.Errorf("enroll refused (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
@@ -132,13 +139,13 @@ func SaveState(dir string, state State) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	defer func() { _ = os.Remove(tmp.Name()) }()
 	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
 	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {

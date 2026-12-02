@@ -46,7 +46,7 @@ func run(ctx context.Context, dir string, state identity.State, key ed25519.Priv
 	}
 	client := &tunnel.Client{State: state, Key: key, Version: Version, HTTPClient: httpClient()}
 	fence := &plumber{scope: sc}
-	ex := newExclusions(sc, fence.gateway(), client)
+	ex := newExclusions(sc, fence.gateway(ctx), client)
 	fence.dropped = ex.Dropped
 	ex.refresh(ctx, true)
 	report := ex.report()
@@ -124,12 +124,12 @@ type plumber struct {
 }
 
 // gateway is the router of the toolbox's segment; zero for none.
-func (p *plumber) gateway() netip.Addr {
+func (p *plumber) gateway(ctx context.Context) netip.Addr {
 	_, _, seg, err := p.uplink()
 	if err != nil {
 		return netip.Addr{}
 	}
-	return defaultGateway(seg)
+	return defaultGateway(ctx, seg)
 }
 
 func (p *plumber) Plumb(ctx context.Context, pid int) (netip.Prefix, error) {
@@ -137,7 +137,7 @@ func (p *plumber) Plumb(ctx context.Context, pid int) (netip.Prefix, error) {
 	if err != nil {
 		return netip.Prefix{}, err
 	}
-	gw := defaultGateway(seg)
+	gw := defaultGateway(ctx, seg)
 	addr, err := netplumb.PickAddress(ctx, seg, host, gw, netplumb.ARP{Iface: parent})
 	if err != nil {
 		return netip.Prefix{}, err
@@ -171,12 +171,12 @@ func (p *plumber) uplink() (string, netip.Addr, netip.Prefix, error) {
 }
 
 // defaultGateway is the host's default route, when it lies on seg.
-func defaultGateway(seg netip.Prefix) netip.Addr {
-	out, err := execOutput("ip", "-4", "route", "show", "default")
+func defaultGateway(ctx context.Context, seg netip.Prefix) netip.Addr {
+	out, err := osexec.CommandContext(ctx, "ip", "-4", "route", "show", "default").Output()
 	if err != nil {
 		return netip.Addr{}
 	}
-	fields := strings.Fields(out)
+	fields := strings.Fields(string(out))
 	for i, f := range fields {
 		if f == "via" && i+1 < len(fields) {
 			if gw, err := netip.ParseAddr(fields[i+1]); err == nil && seg.Contains(gw) {
@@ -200,17 +200,18 @@ func (p *plumber) startListeners(ctx context.Context, up func() listener.Upstrea
 
 // The link address exists only while a toolbox is plumbed; listen when it does.
 func retryListen(ctx context.Context, addr string, serve func(net.Listener) error) {
+	var lc net.ListenConfig
 	for ctx.Err() == nil {
-		l, err := net.Listen("tcp", addr)
+		l, err := lc.Listen(ctx, "tcp", addr)
 		if err != nil {
 			time.Sleep(time.Second)
 			continue
 		}
-		go func() { <-ctx.Done(); l.Close() }()
+		go func() { <-ctx.Done(); _ = l.Close() }()
 		if err := serve(l); err != nil && ctx.Err() == nil {
 			slog.Warn("listener stopped", "addr", addr, "error", err)
 		}
-		l.Close()
+		_ = l.Close()
 	}
 }
 
@@ -317,9 +318,4 @@ func send(s *tunnel.Session, t string, items []map[string]any, requeue func([]ma
 			slog.Warn("could not report to HKr; will retry", "frame", t, "error", fmt.Sprint(err))
 		}
 	}
-}
-
-func execOutput(name string, args ...string) (string, error) {
-	out, err := osexec.Command(name, args...).Output()
-	return string(out), err
 }

@@ -25,7 +25,7 @@ type fakeUp struct {
 func (f *fakeUp) HTTP(_ context.Context, method, path string, h http.Header, body []byte) (*http.Response, error) {
 	f.gotPath, f.gotHeader, f.gotBody = path, h, string(body)
 	return &http.Response{
-		StatusCode: 202,
+		StatusCode: http.StatusAccepted,
 		Header:     http.Header{"Content-Type": {"application/json"}},
 		Body:       io.NopCloser(strings.NewReader(`{"accepted":0}`)),
 	}, nil
@@ -44,7 +44,7 @@ func (f *fakeUp) DialTCP(_ context.Context, runID, host string, port int) (io.Re
 func TestForwardsIngestPath(t *testing.T) {
 	up := &fakeUp{}
 	h := HTTP(func() Upstream { return up })
-	req := httptest.NewRequest("POST", "/api/runs/r1/events", strings.NewReader(`{"events":[]}`))
+	req := httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/events", strings.NewReader(`{"events":[]}`))
 	req.Header.Set("Authorization", "Bearer tok")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -60,7 +60,7 @@ func TestForwardsIngestPath(t *testing.T) {
 func TestRefusesOtherPaths(t *testing.T) {
 	up := &fakeUp{}
 	rec := httptest.NewRecorder()
-	HTTP(func() Upstream { return up }).ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/me", nil))
+	HTTP(func() Upstream { return up }).ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), "GET", "/api/v1/me", nil))
 	if rec.Code != 404 || up.gotPath != "" {
 		t.Fatalf("got %d, forwarded %q", rec.Code, up.gotPath)
 	}
@@ -68,7 +68,7 @@ func TestRefusesOtherPaths(t *testing.T) {
 
 func TestListenerReturns503WhileDown(t *testing.T) {
 	rec := httptest.NewRecorder()
-	HTTP(func() Upstream { return nil }).ServeHTTP(rec, httptest.NewRequest("POST", "/api/runs/r1/events", nil))
+	HTTP(func() Upstream { return nil }).ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/events", nil))
 	if rec.Code != 503 || rec.Header().Get("Retry-After") != "5" {
 		t.Fatalf("got %d %v", rec.Code, rec.Header())
 	}
@@ -77,7 +77,7 @@ func TestListenerReturns503WhileDown(t *testing.T) {
 func TestRefusesATooLargeBody(t *testing.T) {
 	rec := httptest.NewRecorder()
 	body := strings.NewReader(strings.Repeat("x", MaxBody+1))
-	HTTP(func() Upstream { return &fakeUp{} }).ServeHTTP(rec, httptest.NewRequest("POST", "/api/runs/r1/events", body))
+	HTTP(func() Upstream { return &fakeUp{} }).ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/events", body))
 	if rec.Code != 413 {
 		t.Fatalf("got %d", rec.Code)
 	}
@@ -85,13 +85,13 @@ func TestRefusesATooLargeBody(t *testing.T) {
 
 func connect(t *testing.T, up Upstream, line string) (*bufio.Reader, net.Conn) {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
 	go func() { _ = Connect(l, func() Upstream { return up }, func() string { return "run1" }) }()
-	c, err := net.Dial("tcp", l.Addr().String())
+	c, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", l.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

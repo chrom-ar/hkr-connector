@@ -23,9 +23,9 @@ import (
 )
 
 var (
-	// ErrRevoked: HKr revoked this connector (close 4003). Exit for good.
+	// ErrRevoked is HKr revoking this connector (close 4003): exit for good.
 	ErrRevoked = errors.New("connector revoked in HKr")
-	// ErrSuperseded: a newer connector for the network took over (4009).
+	// ErrSuperseded is a newer connector for the network taking over (4009).
 	ErrSuperseded = errors.New("another connector took over this network")
 )
 
@@ -111,11 +111,14 @@ func Backoff(attempt int, r *rand.Rand) time.Duration {
 func (c *Client) once(ctx context.Context) (up bool, err error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	ws, _, err := websocket.Dial(dialCtx, c.State.SocketURL, &websocket.DialOptions{HTTPClient: c.HTTPClient})
+	ws, resp, err := websocket.Dial(dialCtx, c.State.SocketURL, &websocket.DialOptions{HTTPClient: c.HTTPClient})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	if err != nil {
 		return false, err
 	}
-	defer ws.CloseNow()
+	defer func() { _ = ws.CloseNow() }()
 	ws.SetReadLimit(frame.MaxFrame + 4 + seal.TagSize)
 
 	keys, err := c.handshake(ctx, ws)

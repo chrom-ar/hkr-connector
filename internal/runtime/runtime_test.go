@@ -33,34 +33,34 @@ func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/v1.41")
 
 	switch {
-	case r.Method == "POST" && path == "/images/create":
+	case r.Method == http.MethodPost && path == "/images/create":
 		f.auth = r.Header.Get("X-Registry-Auth")
 		_, _ = w.Write([]byte(`{"status":"done"}`))
-	case r.Method == "GET" && strings.HasPrefix(path, "/images/"):
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/images/"):
 		_, _ = w.Write([]byte(`{"RepoDigests":["r/i@sha256:abc"]}`))
-	case r.Method == "POST" && path == "/containers/create":
+	case r.Method == http.MethodPost && path == "/containers/create":
 		_ = json.NewDecoder(r.Body).Decode(&f.created)
-		w.WriteHeader(201)
+		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"Id":"c0ffee"}`))
-	case r.Method == "POST" && path == "/containers/c0ffee/start":
-		w.WriteHeader(204)
-	case r.Method == "POST" && path == "/containers/c0ffee/exec":
-		w.WriteHeader(201)
+	case r.Method == http.MethodPost && path == "/containers/c0ffee/start":
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodPost && path == "/containers/c0ffee/exec":
+		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"Id":"e1"}`))
-	case r.Method == "POST" && path == "/exec/e1/start":
+	case r.Method == http.MethodPost && path == "/exec/e1/start":
 		w.Header().Set("Content-Type", "application/vnd.docker.multiplexed-stream")
 		_, _ = w.Write(muxed(1, f.output))
-	case r.Method == "GET" && path == "/exec/e1/json":
+	case r.Method == http.MethodGet && path == "/exec/e1/json":
 		_, _ = w.Write([]byte(`{"ExitCode":` + itoa(f.exit) + `,"Running":false}`))
-	case r.Method == "PUT" && path == "/containers/c0ffee/archive":
+	case r.Method == http.MethodPut && path == "/containers/c0ffee/archive":
 		f.archive, _ = io.ReadAll(r.Body)
-		w.WriteHeader(200)
-	case r.Method == "GET" && path == "/containers/c0ffee/json":
+		w.WriteHeader(http.StatusOK)
+	case r.Method == http.MethodGet && path == "/containers/c0ffee/json":
 		_, _ = w.Write([]byte(`{"State":{"Running":true}}`))
-	case r.Method == "GET" && path == "/containers/gone/json":
-		w.WriteHeader(404)
+	case r.Method == http.MethodGet && path == "/containers/gone/json":
+		w.WriteHeader(http.StatusNotFound)
 	default:
-		w.WriteHeader(404)
+		w.WriteHeader(http.StatusNotFound)
 	}
 }
 

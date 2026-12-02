@@ -108,6 +108,7 @@ type Monitor struct {
 	hosts map[netip.Addr]*host
 }
 
+// NewMonitor tracks hosts under p.
 func NewMonitor(p Policy) *Monitor {
 	return &Monitor{policy: p, hosts: map[netip.Addr]*host{}}
 }

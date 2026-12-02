@@ -11,7 +11,7 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/frame"
 )
 
-// ErrRefused: HKr would not open that destination.
+// ErrRefused is HKr not opening that destination.
 var ErrRefused = errors.New("tunnel: HKr refused the destination")
 
 // maxBuffered is how much of a forwarded answer may wait unread; past it

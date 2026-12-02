@@ -29,6 +29,7 @@ type Stream struct {
 	seq uint64
 }
 
+// NewStream starts a direction at sequence 0 under key.
 func NewStream(key []byte) *Stream {
 	return &Stream{key: key}
 }

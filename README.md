@@ -25,6 +25,66 @@ can read exactly what it does before you run it. See
 - For now, outbound HTTPS to Amazon ECR to pull the toolbox image. A later
   version relays the image through the one connection.
 
+## Install
+
+### Debian, Ubuntu
+
+```sh
+curl -fsSL https://packages.chrom.ar/chroma.gpg | sudo tee /usr/share/keyrings/chroma.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/chroma.gpg] https://packages.chrom.ar/apt stable main" | sudo tee /etc/apt/sources.list.d/chroma.list
+sudo apt update && sudo apt install hkr-connector
+```
+
+### Fedora, RHEL
+
+```sh
+sudo curl -fsSLo /etc/yum.repos.d/chroma.repo https://packages.chrom.ar/rpm/chroma.repo
+sudo dnf install hkr-connector
+```
+
+The packages install `hkr-connector` and a systemd unit, `hkr-connector`,
+which they do not start: enroll first (see *Use*).
+
+### Any other Linux
+
+Download `hkr-connector_linux_amd64.tar.gz` (or `_arm64`) and
+`checksums.txt` from the [latest
+release](https://github.com/chrom-ar/hkr-connector/releases/latest), check
+them as below, and put `hkr-connector` in `/usr/local/bin`.
+
+### Check what you run
+
+Every release is built by GitHub Actions from its tag, and signed there.
+Before you run it:
+
+1. **The checksums:** `sha256sum --ignore-missing -c checksums.txt`.
+2. **The signature:** with the [GitHub CLI](https://cli.github.com),
+
+   ```sh
+   gh attestation verify hkr-connector_linux_amd64.tar.gz --repo chrom-ar/hkr-connector
+   ```
+
+   This proves the file was built by this repository's release workflow,
+   from the tag it names.
+3. **The source, if you want to go further:** builds are reproducible.
+   With Go at the version in `go.mod`:
+
+   ```sh
+   git clone https://github.com/chrom-ar/hkr-connector && cd hkr-connector
+   git checkout v1.2.3
+   make reproduce V=1.2.3
+   ```
+
+   It prints the SHA-256 of the binaries it built. They match the ones in
+   the release's tarballs, byte for byte.
+
+### Upgrade
+
+With the packages, `sudo apt upgrade` or `sudo dnf upgrade`, then
+`sudo systemctl restart hkr-connector`. Otherwise, replace the binary with
+a newer checked release. HKr shows each connector's version, and the
+connector keeps its identity across upgrades.
+
 ## Use
 
 1. **Add the network in HKr**, under *Domains → Test an internal network
@@ -41,7 +101,8 @@ can read exactly what it does before you run it. See
 3. **Start it:**
 
    ```sh
-   sudo hkr-connector run
+   sudo systemctl enable --now hkr-connector   # installed from a package
+   sudo hkr-connector run                      # or in the foreground
    ```
 
    It reports to HKr what it can reach: every private segment this machine
@@ -53,7 +114,8 @@ can read exactly what it does before you run it. See
 | `hkr-connector status` | Shows which network it serves and the HKr key it trusts |
 | `hkr-connector version` | Prints its version |
 
-**Revoking** it in HKr stops it at once; it exits with status 3.
+**Revoking** it in HKr stops it at once; it exits with status 3, and
+systemd leaves it stopped.
 
 ## What it enforces
 
@@ -71,9 +133,11 @@ can read exactly what it does before you run it. See
 ## Development
 
 ```sh
-make check   # gofmt, vet, go test -race ./...
+make check   # gofmt, tidy, vet, staticcheck, golangci-lint, tests, govulncheck, cross-builds
 docker run --rm --privileged -v "$PWD":/src -w /src golang:1.27 make netns-deps netns
              # the boundary itself, as root in Linux
+make deps    # dependencies with newer versions; make update takes them
+make release # tags the next version from CHANGELOG.md's Unreleased section; CI publishes
 ```
 
 The wire protocol is in [docs/protocol.md](docs/protocol.md). The

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mdlayher/arp"
+	"golang.org/x/sys/unix"
 
 	"github.com/chrom-ar/hkr-connector/internal/boundary"
 )
@@ -123,11 +124,11 @@ func Ready() error {
 
 // The netdev egress hook arrived in Linux 5.16.
 func checkKernel() error {
-	out, err := exec.Command("uname", "-r").Output()
-	if err != nil {
+	var u unix.Utsname
+	if err := unix.Uname(&u); err != nil {
 		return err
 	}
-	parts := strings.SplitN(strings.TrimSpace(string(out)), ".", 3)
+	parts := strings.SplitN(unix.ByteSliceToString(u.Release[:]), ".", 3)
 	if len(parts) < 2 {
 		return nil
 	}
@@ -155,6 +156,7 @@ func run(ctx context.Context, stdin []byte, args ...string) error {
 // requests 200 ms apart; any answer means the address is taken.
 type ARP struct{ Iface string }
 
+// Answers is whether anything on the segment claims addr.
 func (a ARP) Answers(_ context.Context, addr netip.Addr) (bool, error) {
 	ifi, err := net.InterfaceByName(a.Iface)
 	if err != nil {

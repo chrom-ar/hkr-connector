@@ -1,41 +1,108 @@
-# The quality gate. `make check` runs what CI's first job runs.
+# The quality gate. `make check` runs what CI's first job runs, in order.
 
-VERSION := $(shell git describe --tags --always 2>/dev/null || echo dev)
-LDFLAGS := -s -w -X main.Version=$(VERSION)
+TOOL      := go tool -modfile=tools/go.mod
+# The tool built for this machine, to analyse the Linux-only code with.
+HOSTTOOL   = $$($(TOOL) -n $(1))
+PLATFORMS := linux/amd64 linux/arm64 darwin/arm64
 
-.PHONY: check deps update fmt vet test netns-deps netns build
+.PHONY: check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns build reproduce release release-check release-snapshot
 
-check: fmt vet test
+check: fmt tidy vet staticcheck lint test vulncheck cross
 
-# Updates every dependency to its latest version, then runs the gate.
+# Updates dependencies, test ones included, and the pinned tools to their
+# latest releases, then runs every check.
 update:
 	go get -u -t ./...
 	go mod tidy
+	cd tools && go get tool && go mod tidy
 	$(MAKE) check
 
-# Lists the dependencies that have newer versions.
+# Lists the dependencies (and pinned tools) that have newer versions.
 deps:
 	go list -m -u -f '{{if .Update}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' all
+	cd tools && go list -m -u -f '{{if .Update}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' all | grep -E 'golangci-lint|honnef.co/go/tools|golang.org/x/vuln|goreleaser' || true
 
 fmt:
 	@out="$$(gofmt -l .)"; if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
+
+tidy:
+	go mod tidy -diff
+	cd tools && go mod tidy -diff
 
 vet:
 	go vet ./...
 	GOOS=linux go vet -tags netns ./...
 
+staticcheck:
+	$(TOOL) staticcheck ./...
+	GOOS=linux $(call HOSTTOOL,staticcheck) -tags netns ./...
+
+lint:
+	$(TOOL) golangci-lint run
+	GOOS=linux $(call HOSTTOOL,golangci-lint) run --build-tags netns
+
 test:
 	go test -race ./...
+
+vulncheck:
+	GOOS=linux $(call HOSTTOOL,govulncheck) ./...
+
+cross:
+	@for p in $(PLATFORMS); do \
+		echo "go build $$p"; \
+		GOOS=$${p%/*} GOARCH=$${p#*/} go build -o /dev/null ./... || exit 1; \
+	done
 
 # The boundary, for real: root on Linux >= 5.16 with iproute2, nftables and
 # util-linux. From a Mac:
 #   docker run --rm --privileged -v "$PWD":/src -w /src golang:1.27 make netns-deps netns
 netns-deps:
-	apt-get update -qq && apt-get install -y -qq iproute2 nftables util-linux iputils-ping
+	apt-get update -qq && apt-get install -y -qq iproute2 nftables util-linux iputils-ping curl
 
 netns:
 	go test -tags netns -count=1 -v ./internal/netplumb/
 
 build:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/hkr-connector-linux-amd64 ./cmd/hkr-connector
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/hkr-connector-linux-arm64 ./cmd/hkr-connector
+	CGO_ENABLED=0 go build -trimpath -o bin/hkr-connector ./cmd/hkr-connector
+
+# Rebuilds a release's binaries from its tag, byte for byte, to check them
+# against the published ones: git checkout v1.2.3 && make reproduce V=1.2.3
+reproduce:
+	@test -n "$(V)" || { echo "usage: make reproduce V=1.2.3, on the tag v1.2.3"; exit 1; }
+	@for arch in amd64 arm64; do \
+		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath \
+			-ldflags "-s -w -X main.Version=$(V)" \
+			-o dist/reproduce/linux_$$arch/hkr-connector ./cmd/hkr-connector || exit 1; \
+	done
+	@cd dist/reproduce && sha256sum */hkr-connector 2>/dev/null || shasum -a 256 */hkr-connector
+
+# Cuts a release: make release bumps the patch version of the last tag
+# (0.4.0 -> 0.4.1); BUMP=minor or BUMP=major for bigger steps, or V=1.2.3.
+# Renames CHANGELOG.md's "## Unreleased" to the version, commits, tags
+# and pushes; CI publishes.
+BUMP ?= patch
+LAST := $(shell git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')
+NEXT := $(shell echo "$(or $(LAST),0.0.0)" | awk -F. -v b="$(BUMP)" '{ \
+	if (b == "major") print $$1+1 ".0.0"; \
+	else if (b == "minor") print $$1 "." $$2+1 ".0"; \
+	else print $$1 "." $$2 "." $$3+1 }')
+V ?= $(NEXT)
+
+release:
+	@echo "$(V)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$' || { echo "bad version $(V): use BUMP=major|minor|patch or V=1.2.3"; exit 1; }
+	@test "$$(git branch --show-current)" = master || { echo "not on master"; exit 1; }
+	@test -z "$$(git status --porcelain --untracked-files=no)" || { echo "commit or stash your changes first"; exit 1; }
+	@! git rev-parse -q --verify "refs/tags/v$(V)" >/dev/null || { echo "v$(V) already exists"; exit 1; }
+	@grep -q '^## Unreleased$$' CHANGELOG.md || { echo "CHANGELOG.md has no '## Unreleased' section"; exit 1; }
+	@echo "Releasing v$(V) (last: v$(or $(LAST),none))"
+	sed -i.bak 's/^## Unreleased$$/## $(V)/' CHANGELOG.md && rm CHANGELOG.md.bak
+	git commit -qm "Release v$(V)" CHANGELOG.md
+	git tag "v$(V)"
+	git push -q origin master "v$(V)"
+	@echo "Pushed v$(V); CI publishes it: gh run watch"
+
+release-check:
+	$(TOOL) goreleaser check
+
+release-snapshot:
+	$(TOOL) goreleaser release --snapshot --clean --skip=publish

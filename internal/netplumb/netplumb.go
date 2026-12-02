@@ -25,7 +25,7 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/boundary"
 )
 
-// ErrNoFreeAddress: every candidate on the segment answered ARP.
+// ErrNoFreeAddress is every candidate on the segment answering ARP.
 var ErrNoFreeAddress = errors.New("no free address on the segment: every address HKr tried answered. " +
 	"Free one, or exclude fewer, and start the scan again")
 

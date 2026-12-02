@@ -17,7 +17,7 @@ import (
 // nfnetlink_log message types and config commands.
 const (
 	subsysULOG = 4
-	msgPacket  = subsysULOG<<8 | 0
+	msgPacket  = subsysULOG << 8
 	msgConfig  = subsysULOG<<8 | 1
 	cfgCmd     = 1
 	cfgMode    = 2

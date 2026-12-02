@@ -35,7 +35,7 @@ const (
 	apiVersion = "v1.41"
 )
 
-// ErrNoRuntime: neither Docker nor Podman answers.
+// ErrNoRuntime is neither Docker nor Podman answering.
 var ErrNoRuntime = errors.New("no container runtime: install Docker or Podman (part 2 of the connector bundles one)")
 
 //go:embed seccomp_default.json
@@ -86,7 +86,7 @@ func (e *Engine) ping(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	return nil
 }
 
@@ -144,7 +144,7 @@ func (e *Engine) Provision(ctx context.Context, s Spec) (Started, error) {
 	if err != nil {
 		return Started{}, fmt.Errorf("start: %w", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	return Started{ID: created.Id, Digest: e.digest(ctx, s.Image)}, nil
 }
 
@@ -227,7 +227,7 @@ func (e *Engine) Exec(ctx context.Context, id string, s ExecSpec) (ExecResult, e
 		return ExecResult{}, fmt.Errorf("exec: %w", err)
 	}
 	output, err := demux(resp.Body, MaxOutput)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if err != nil {
 		return ExecResult{}, err
 	}
@@ -399,7 +399,7 @@ func (e *Engine) do(ctx context.Context, method, p string, header http.Header, b
 	}
 	if resp.StatusCode >= 300 && !ok[resp.StatusCode] {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, &statusError{resp.StatusCode, strings.TrimSpace(string(raw))}
 	}
 	return resp, nil

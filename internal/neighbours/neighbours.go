@@ -79,15 +79,15 @@ func sourceOf(p []byte, protocol uint16) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// maxProbed is the largest IPv4 exclusion probed with ARP: a /24.
-const maxProbed = 256
+// minProbedBits makes the largest IPv4 exclusion probed with ARP a /24.
+const minProbedBits = 24
 
 // ProbeTargets are the addresses of the IPv4 exclusions small enough to
 // probe, inside a segment, without their network and broadcast addresses.
 func ProbeTargets(b boundary.Boundary) []netip.Addr {
 	var out []netip.Addr
 	for _, e := range b.Excluded {
-		if !e.Addr().Is4() || e.Bits() < 24 {
+		if !e.Addr().Is4() || e.Bits() < minProbedBits {
 			continue
 		}
 		for a := e.Masked().Addr(); e.Contains(a); a = a.Next() {
@@ -120,6 +120,7 @@ type Table struct {
 	known map[netip.Addr]net.HardwareAddr
 }
 
+// NewTable starts empty.
 func NewTable() *Table {
 	return &Table{known: map[netip.Addr]net.HardwareAddr{}}
 }

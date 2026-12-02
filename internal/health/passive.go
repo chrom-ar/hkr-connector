@@ -37,6 +37,7 @@ type Handshakes struct {
 	pending map[flow]time.Time
 }
 
+// NewHandshakes starts with no SYN pending.
 func NewHandshakes() *Handshakes {
 	return &Handshakes{pending: map[flow]time.Time{}}
 }
@@ -140,6 +141,7 @@ type target struct {
 	open    uint16 // a TCP port seen answering; 0 for none
 }
 
+// NewTargets holds at most max hosts.
 func NewTargets(max int) *Targets {
 	return &Targets{max: max, hosts: map[netip.Addr]*target{}}
 }

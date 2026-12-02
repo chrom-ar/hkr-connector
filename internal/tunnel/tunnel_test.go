@@ -163,12 +163,12 @@ func client(t *testing.T, url string) (*Client, *fakeHKr) {
 	return c, f
 }
 
-func run(t *testing.T, c *Client) (context.CancelFunc, chan error) {
+func run(t *testing.T, c *Client) chan error {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- c.Run(ctx) }()
 	t.Cleanup(cancel)
-	return cancel, done
+	return done
 }
 
 func TestAnswersAReq(t *testing.T) {
@@ -188,7 +188,7 @@ func TestRefusesAServerItDidNotPin(t *testing.T) {
 	c, f := client(t, "")
 	_, other, _ := ed25519.GenerateKey(nil)
 	f.key = other
-	_, done := run(t, c)
+	done := run(t, c)
 
 	select {
 	case <-f.ready:
@@ -200,7 +200,7 @@ func TestRefusesAServerItDidNotPin(t *testing.T) {
 
 func TestRevokedExits(t *testing.T) {
 	c, f := client(t, "")
-	_, done := run(t, c)
+	done := run(t, c)
 	ws := <-f.ready
 	ws.Close(4003, "revoked")
 
@@ -216,7 +216,7 @@ func TestRevokedExits(t *testing.T) {
 
 func TestSupersededExits(t *testing.T) {
 	c, f := client(t, "")
-	_, done := run(t, c)
+	done := run(t, c)
 	ws := <-f.ready
 	ws.Close(4009, "superseded")
 
@@ -340,6 +340,7 @@ func TestForwardsHTTPAndStreamsTheAnswer(t *testing.T) {
 			got <- "error: " + err.Error()
 			return
 		}
+		defer func() { _ = resp.Body.Close() }()
 		b, _ := io.ReadAll(resp.Body)
 		got <- strings.Join([]string{resp.Header.Get("Content-Type"), string(b)}, "|") + "|" + itoa(resp.StatusCode)
 	}()

@@ -38,7 +38,7 @@ func main() {
 		err = runCmd(os.Args[2:])
 	case "status":
 		err = status(os.Args[2:])
-	case "version":
+	case "version", "--version":
 		fmt.Println(Version)
 	default:
 		usage()
@@ -85,7 +85,7 @@ func enroll(args []string) error {
 		return err
 	}
 	host, _ := os.Hostname()
-	state, err := identity.Enroll(*url, *token, host, Version, *dir, httpClient())
+	state, err := identity.Enroll(context.Background(), *url, *token, host, Version, *dir, httpClient())
 	if err != nil {
 		return err
 	}

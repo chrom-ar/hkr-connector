@@ -52,6 +52,7 @@ type Entry[K comparable, V any] struct {
 	Count
 }
 
+// Tally counts per key K, keeping the first V added under each.
 type Tally[K comparable, V any] struct {
 	max int
 
@@ -62,10 +63,12 @@ type Tally[K comparable, V any] struct {
 	queued   []map[string]any
 }
 
+// New holds at most max keys.
 func New[K comparable, V any](max int) *Tally[K, V] {
 	return &Tally[K, V]{max: max, seen: map[K]*Entry[K, V]{}}
 }
 
+// Add counts k, seen at at.
 func (t *Tally[K, V]) Add(k K, sample V, at time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

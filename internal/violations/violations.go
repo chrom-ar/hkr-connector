@@ -86,10 +86,12 @@ type Aggregator struct {
 	tally *tally.Tally[key, Event]
 }
 
+// NewAggregator holds at most max destinations.
 func NewAggregator(max int) *Aggregator {
 	return &Aggregator{tally: tally.New[key, Event](max)}
 }
 
+// Add counts e, refused at at.
 func (a *Aggregator) Add(e Event, at time.Time) {
 	a.tally.Add(key{e.Addr, e.Protocol, e.Port}, e, at)
 }

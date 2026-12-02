@@ -66,7 +66,7 @@ func TestEnrollWritesStateWith0600(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	state, err := Enroll(srv.URL, "tok", "probe-1", "0.1.0", dir, srv.Client())
+	state, err := Enroll(t.Context(), srv.URL, "tok", "probe-1", "0.1.0", dir, srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,14 +104,14 @@ func TestEnrollRefusalIsAnError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := Enroll(srv.URL, "tok", "h", "v", t.TempDir(), srv.Client())
+	_, err := Enroll(t.Context(), srv.URL, "tok", "h", "v", t.TempDir(), srv.Client())
 	if err == nil || !strings.Contains(err.Error(), "used") {
 		t.Fatalf("want the refusal, got %v", err)
 	}
 }
 
 func TestEnrollRefusesPlainHTTPExceptLoopback(t *testing.T) {
-	if _, err := Enroll("http://hkr.example.com", "tok", "h", "v", t.TempDir(), http.DefaultClient); err == nil ||
+	if _, err := Enroll(t.Context(), "http://hkr.example.com", "tok", "h", "v", t.TempDir(), http.DefaultClient); err == nil ||
 		!strings.Contains(err.Error(), "https") {
 		t.Fatalf("enrolled over plain HTTP: %v", err)
 	}

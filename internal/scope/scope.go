@@ -16,6 +16,7 @@ import (
 // Discover computes the boundary for a set of exclusions.
 type Discover func(exclusions []netip.Prefix) boundary.Boundary
 
+// Scope holds HKr's exclusions and the run in progress, if any.
 type Scope struct {
 	discover Discover
 
@@ -27,6 +28,7 @@ type Scope struct {
 	running []netip.Prefix
 }
 
+// New starts from requested, the exclusions HKr last sent.
 func New(requested []string, discover Discover) *Scope {
 	return &Scope{discover: discover, requested: slices.Clone(requested)}
 }

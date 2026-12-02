@@ -1,0 +1,73 @@
+# Releases (run by .github/workflows/release.yml when a v* tag is pushed).
+# Check locally with: make release-check (and make release-snapshot).
+# Builds are reproducible: `make reproduce V=<version>` on the tag rebuilds
+# the same binaries.
+version: 2
+
+project_name: hkr-connector
+
+before:
+  hooks:
+    - go mod tidy -diff
+
+builds:
+  - id: hkr-connector
+    main: ./cmd/hkr-connector
+    binary: hkr-connector
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    # Keep in step with the Makefile's reproduce target.
+    ldflags:
+      - -s -w -X main.Version={{.Version}}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos: [linux]
+    goarch: [amd64, arm64]
+
+archives:
+  - id: hkr-connector
+    formats: [tar.gz]
+    # Stable names, so releases/latest/download/<name> always works.
+    name_template: "hkr-connector_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - CHANGELOG.md
+      - LICENSE
+      - NOTICE
+      - packaging/hkr-connector.service
+
+checksum:
+  name_template: checksums.txt
+
+nfpms:
+  - id: hkr-connector
+    package_name: hkr-connector
+    vendor: Chroma
+    homepage: https://github.com/chrom-ar/hkr-connector
+    maintainer: Chroma <admin@chrom.ar>
+    description: "Lets HKr test a network from the inside, over one outbound connection."
+    license: MIT
+    formats: [deb, rpm]
+    file_name_template: "{{ .PackageName }}_{{ .Os }}_{{ .Arch }}{{ .ConventionalExtension }}"
+    bindir: /usr/bin
+    contents:
+      - src: packaging/hkr-connector.service
+        dst: /usr/lib/systemd/system/hkr-connector.service
+    dependencies:
+      - nftables
+      - util-linux
+    overrides:
+      deb:
+        dependencies: [iproute2]
+      rpm:
+        dependencies: [iproute]
+
+changelog:
+  # Release notes come from CHANGELOG.md, written for the people who run it.
+  disable: true
+
+release:
+  github:
+    owner: chrom-ar
+    name: hkr-connector

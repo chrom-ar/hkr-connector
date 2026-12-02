@@ -1,0 +1,48 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - noctx
+    - revive
+    - unconvert
+    - unparam
+    - usestdlibvars
+  settings:
+    revive:
+      rules:
+        - name: exported
+        - name: package-comments
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      # Tests read and run what they set up themselves, build packets by
+      # hand, write their own testdata, and ignore cleanup errors.
+      - path: _test\.go
+        linters: [gosec]
+        text: "G104|G114|G115|G122|G204|G304|G306|G404|G602|G703"
+      # Backoff jitter and ICMP echo ids: unpredictability is not needed.
+      - path: internal/(tunnel/client|health/probe)\.go
+        linters: [gosec]
+        text: G404
+      # The state directory is the operator's --state-dir.
+      - path: internal/identity/identity\.go
+        linters: [gosec]
+        text: G304
+      # ip, nft and nsenter, with argument lists the connector builds.
+      - path: internal/netplumb/apply_linux\.go
+        linters: [gosec]
+        text: G204
+      # Docker's or Podman's Engine API, on the local socket.
+      - path: internal/runtime/runtime\.go
+        linters: [gosec]
+        text: "G703|G704"
+
+formatters:
+  enable:
+    - gofmt

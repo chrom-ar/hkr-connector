@@ -44,14 +44,16 @@ const (
 
 func sh(t *testing.T, args ...string) string {
 	t.Helper()
-	out, err := exec.Command(args[0], args[1:]...).CombinedOutput()
+	out, err := exec.CommandContext(context.Background(), args[0], args[1:]...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s: %v\n%s", strings.Join(args, " "), err, out)
 	}
 	return string(out)
 }
 
-func try(args ...string) error { return exec.Command(args[0], args[1:]...).Run() }
+func try(args ...string) error {
+	return exec.CommandContext(context.Background(), args[0], args[1:]...).Run()
+}
 
 // A segment with a router (the gateway) and a target, both counting what
 // reaches them, and a toolbox namespace held open by a sleeping process.
@@ -80,13 +82,13 @@ func lab(t *testing.T) (pid int) {
 		rules := "table netdev cnt {\n chain in {\n  type filter hook ingress device " + n.dev +
 			" priority 0;\n  ip daddr " + outside + " counter\n  udp dport 9 counter\n" +
 			"  @ll,96,16 0x0806 @ll,224,32 0x0a4d0009 counter\n }\n}\n"
-		cmd := exec.Command("ip", "netns", "exec", n.ns, "nft", "-f", "-")
+		cmd := exec.CommandContext(context.Background(), "ip", "netns", "exec", n.ns, "nft", "-f", "-")
 		cmd.Stdin = strings.NewReader(rules)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("counters: %v %s", err, out)
 		}
 	}
-	sleeper := exec.Command("unshare", "-n", "sleep", "600")
+	sleeper := exec.CommandContext(context.Background(), "unshare", "-n", "sleep", "600")
 	if err := sleeper.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +144,7 @@ func counted(t *testing.T, ns string) (outsideSeen, udpSeen int) {
 func toolbox(pid int, args ...string) *exec.Cmd {
 	base := []string{"-t", strconv.Itoa(pid), "-n", "setpriv",
 		"--inh-caps=-all,+net_raw", "--ambient-caps=+net_raw", "--bounding-set=-all,+net_raw", "--"}
-	return exec.Command("nsenter", append(base, args...)...)
+	return exec.CommandContext(context.Background(), "nsenter", append(base, args...)...)
 }
 
 func TestInsideBoundaryPasses(t *testing.T) {
@@ -175,7 +177,7 @@ func TestRawPacketOutsideBoundaryIsDropped(t *testing.T) {
 		cmd := toolbox(pid, self, "-test.run=TestHelperSendRaw")
 		cmd.Env = append(os.Environ(), "HKR_RAW_MAC="+mac, "HKR_RAW_DST="+dst)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			rules, _ := exec.Command("nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-a", "list", "ruleset").CombinedOutput()
+			rules, _ := exec.CommandContext(context.Background(), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-a", "list", "ruleset").CombinedOutput()
 			t.Fatalf("raw send to %s: %v %s\ntoolbox ruleset:\n%s", dst, err, out, rules)
 		}
 	}
@@ -363,7 +365,7 @@ func TestTheLinkReachesOnlyTheListeners(t *testing.T) {
 	pid := lab(t)
 	serve := func(addr string) (accepted chan struct{}) {
 		accepted = make(chan struct{}, 4)
-		l, err := net.Listen("tcp", addr)
+		l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", addr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -613,7 +615,7 @@ func TestHelperListen(t *testing.T) {
 	if addr == "" {
 		t.Skip("helper")
 	}
-	l, err := net.Listen("tcp", addr)
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -635,7 +637,7 @@ func TestHelperListen(t *testing.T) {
 func TestHandshakesAreSampledAndTimed(t *testing.T) {
 	pid := lab(t)
 	self, _ := os.Executable()
-	srv := exec.Command("ip", "netns", "exec", "tgt", self, "-test.run=TestHelperListen")
+	srv := exec.CommandContext(context.Background(), "ip", "netns", "exec", "tgt", self, "-test.run=TestHelperListen")
 	srv.Env = append(os.Environ(), "HKR_LISTEN="+target+":8080")
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)

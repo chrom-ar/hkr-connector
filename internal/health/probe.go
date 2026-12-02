@@ -36,7 +36,7 @@ func connect(ctx context.Context, t ProbeTarget) error {
 	d := net.Dialer{Timeout: probeTimeout}
 	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(t.Host.String(), strconv.Itoa(int(t.Port))))
 	if err == nil {
-		c.Close()
+		_ = c.Close()
 	}
 	return err
 }

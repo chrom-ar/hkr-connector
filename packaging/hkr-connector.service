@@ -1,0 +1,15 @@
+[Unit]
+Description=HKr connector
+Documentation=https://github.com/chrom-ar/hkr-connector
+Wants=network-online.target
+After=network-online.target docker.service podman.socket
+
+[Service]
+ExecStart=/usr/bin/hkr-connector run
+Restart=on-failure
+RestartSec=5
+# 3: revoked in HKr. 4: another connector took over the network.
+RestartPreventExitStatus=3 4
+
+[Install]
+WantedBy=multi-user.target

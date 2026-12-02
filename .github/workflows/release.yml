@@ -1,0 +1,59 @@
+name: release
+
+# Pushing a tag like v1.2.3 builds and publishes a release: Linux binaries
+# (amd64, arm64), .deb and .rpm packages, checksums and a signed provenance
+# attestation, then has chrom-ar/packages rebuild the apt and dnf
+# repositories. Release notes are the tag's section of CHANGELOG.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write     # create the release
+  id-token: write     # sign the attestation
+  attestations: write # store the attestation
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20 # A hang should fail, not run for hours.
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          # Its own cache key: GoReleaser and the release builds are big.
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
+            .goreleaser.yaml
+      - run: make check
+      - name: Release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          awk -v v="$version" '
+            $0 ~ "^## " { if (found) exit; if ($2 == v) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "CHANGELOG.md has no section '## $version'" >&2
+            exit 1
+          fi
+      - name: GoReleaser
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: go tool -modfile=tools/go.mod goreleaser release --clean --release-notes "$RUNNER_TEMP/notes.md"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: dist/checksums.txt
+      # Rebuilds the apt and dnf repositories at packages.chrom.ar
+      # (chrom-ar/packages). PACKAGES_TOKEN has Contents write there.
+      - name: Update the apt and dnf repositories
+        env:
+          GH_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+        run: gh api repos/chrom-ar/packages/dispatches -f event_type=release

@@ -110,10 +110,12 @@ type Tally struct {
 	tally *tally.Tally[key, Frame]
 }
 
+// NewTally counts at most max keys; past them, one overflow.
 func NewTally(max int) *Tally {
 	return &Tally{tally: tally.New[key, Frame](max)}
 }
 
+// Add counts f, seen at at; refused when the fence did not let it out.
 func (t *Tally) Add(f Frame, refused bool, at time.Time) {
 	t.tally.Add(key{f.Kind, f.Target, f.EtherType, refused}, f, at)
 }

@@ -20,7 +20,9 @@ const (
 )
 
 var (
-	ErrTooLarge  = errors.New("frame: too large")
+	// ErrTooLarge is a frame past MaxFrame.
+	ErrTooLarge = errors.New("frame: too large")
+	// ErrMalformed is bytes that are not a frame.
 	ErrMalformed = errors.New("frame: malformed")
 )
 
@@ -37,16 +39,25 @@ func Encode(h Header, body []byte) ([]byte, error) {
 		return nil, fmt.Errorf("frame: header: %w", err)
 	}
 	header := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-	if len(header) > MaxHeader {
+	n, ok := headerLen(header)
+	if !ok {
 		return nil, ErrMalformed
 	}
 	if len(header)+len(body) > MaxFrame {
 		return nil, ErrTooLarge
 	}
 	out := make([]byte, 4, 4+len(header)+len(body))
-	binary.BigEndian.PutUint32(out, uint32(len(header)))
+	binary.BigEndian.PutUint32(out, n)
 	out = append(out, header...)
 	return append(out, body...), nil
+}
+
+// headerLen is the header's length prefix; ok is false past MaxHeader.
+func headerLen(header []byte) (uint32, bool) {
+	if len(header) > MaxHeader {
+		return 0, false
+	}
+	return uint32(len(header)), true // #nosec G115 -- at most MaxHeader
 }
 
 // Decode splits one frame into its header and body.
