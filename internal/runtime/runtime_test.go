@@ -26,6 +26,7 @@ type fakeEngine struct {
 	loaded  []byte
 	loadErr string
 	noImage bool
+	noStart bool
 }
 
 func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +52,11 @@ func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&f.created)
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"Id":"c0ffee"}`))
+	case r.Method == http.MethodPost && path == "/containers/c0ffee/start" && f.noStart:
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"message":"no space left on device"}`))
+	case r.Method == http.MethodDelete && path == "/containers/c0ffee":
+		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPost && path == "/containers/c0ffee/start":
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPost && path == "/containers/c0ffee/exec":
@@ -355,5 +361,16 @@ func TestProvisionOfAMissingImageSaysSo(t *testing.T) {
 	f.noImage = true
 	if _, err := e.Provision(context.Background(), Spec{Image: "r/i:t", RunID: "run1"}); !errors.Is(err, ErrImageMissing) {
 		t.Fatalf("got %v, want ErrImageMissing", err)
+	}
+}
+
+func TestAContainerThatDoesNotStartIsRemoved(t *testing.T) {
+	e, f := engine(t)
+	f.noStart = true
+	if _, err := e.Provision(context.Background(), Spec{Image: "r/i:t", RunID: "run1"}); err == nil {
+		t.Fatal("provisioned a container that did not start")
+	}
+	if last := f.calls[len(f.calls)-1]; last != "DELETE /v1.41/containers/c0ffee" {
+		t.Fatalf("left the container behind: %v", f.calls)
 	}
 }

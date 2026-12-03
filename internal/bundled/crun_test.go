@@ -2,10 +2,12 @@ package bundled
 
 import (
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"testing"
 )
 
@@ -53,5 +55,14 @@ func TestCrunReplacesATamperedBinary(t *testing.T) {
 func TestTheLockPinsBothArchitectures(t *testing.T) {
 	if crunLock.version == "" || len(crunLock.sha["amd64"]) != 64 || len(crunLock.sha["arm64"]) != 64 {
 		t.Fatalf("lock %+v", crunLock)
+	}
+}
+
+//go:embed crun/sources.lock
+var sourcesLock string
+
+func TestTheSourcesAreOfThePinnedCrun(t *testing.T) {
+	if !strings.Contains(sourcesLock, " crun-"+crunLock.version+".tar.gz ") {
+		t.Fatalf("sources.lock does not name crun %s's source", crunLock.version)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/chrom-ar/hkr-connector/internal/frame"
@@ -59,6 +60,8 @@ type Agent struct {
 	loaded  string // the image loaded last
 	address netip.Prefix
 	scripts atomic.Int64
+	// loading is held while the runtime reads the cached blobs.
+	loading sync.RWMutex
 }
 
 // RunID is the run the current toolbox serves.
@@ -133,13 +136,29 @@ func (a *Agent) Handle(ctx context.Context, r *tunnel.Request) {
 	}
 	if err != nil {
 		slog.Error("request failed", "op", r.Op, "error", err)
-		r.Fail(err.Error())
+		r.Fail(wireError(err).Error())
 		return
 	}
 	if result == nil {
 		result = map[string]any{}
 	}
 	r.Respond(result, body)
+}
+
+// ErrDiskFull is the answer HKr shows as the machine being out of disk.
+var ErrDiskFull = errors.New("disk_full")
+
+// wireError is err as HKr reads it.
+func wireError(err error) error {
+	if diskFull(err) {
+		return ErrDiskFull
+	}
+	return err
+}
+
+// diskFull also reads the engine's message: it reports a full disk as text.
+func diskFull(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || err != nil && strings.Contains(err.Error(), syscall.ENOSPC.Error())
 }
 
 // own refuses a container this connector did not start: HKr names
@@ -175,6 +194,9 @@ func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]
 	}
 
 	started, err := a.Runtime.Provision(ctx, spec)
+	if diskFull(err) && a.dropImageCopy() == nil {
+		started, err = a.Runtime.Provision(ctx, spec)
+	}
 	if errors.Is(err, runtime.ErrImageMissing) {
 		return nil, runtime.ErrImageMissing
 	}
@@ -304,6 +326,8 @@ func (a *Agent) imageLoad(ctx context.Context, args map[string]any) (map[string]
 	if err != nil {
 		return nil, err
 	}
+	a.loading.RLock()
+	defer a.loading.RUnlock()
 	tarball, err := a.Images.Archive(ref, m)
 	if err != nil {
 		return nil, err
@@ -320,6 +344,14 @@ func (a *Agent) imageLoad(ctx context.Context, args map[string]any) (map[string]
 	a.mu.Unlock()
 	a.pin()
 	return map[string]any{"image_id": m.Config, "digest": m.Digest}, nil
+}
+
+// dropImageCopy frees the disk the cached blobs take: the runtime holds the
+// image itself, and HKr relays it again if it ever has to.
+func (a *Agent) dropImageCopy() error {
+	a.loading.Lock()
+	defer a.loading.Unlock()
+	return a.Images.Clear()
 }
 
 // pin keeps the image loaded last and the running toolbox's from eviction.

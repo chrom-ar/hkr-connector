@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,6 +30,7 @@ type fakeRuntime struct {
 	failStart bool
 	loaded    []byte
 	noImage   bool
+	fullFor   int // provisions that find no disk space
 }
 
 func (f *fakeRuntime) Provision(_ context.Context, s runtime.Spec) (runtime.Started, error) {
@@ -35,6 +38,10 @@ func (f *fakeRuntime) Provision(_ context.Context, s runtime.Spec) (runtime.Star
 	f.spec = s
 	if f.failStart {
 		return runtime.Started{}, errors.New("pull failed")
+	}
+	if f.fullFor > 0 {
+		f.fullFor--
+		return runtime.Started{}, errors.New("create: 500: apply layer error: write /var/lib/containerd/x: no space left on device")
 	}
 	if f.noImage {
 		return runtime.Started{}, fmt.Errorf("create: %w", runtime.ErrImageMissing)
@@ -282,5 +289,36 @@ func TestProvisionAnswersImageMissingExactly(t *testing.T) {
 	_, err := a.provision(context.Background(), map[string]any{"image": "hkr-runner:latest", "run_id": "run1"})
 	if err == nil || err.Error() != "image_missing" {
 		t.Fatalf("got %v, want exactly image_missing", err)
+	}
+}
+
+func TestProvisionGivesUpTheCachedImageForDiskSpace(t *testing.T) {
+	a, rt, _ := agent(t)
+	manifest, digest := relayed(t, a, []byte("config"), []byte("layer"))
+	if _, err := a.imageLoad(context.Background(), map[string]any{"ref": "r:1", "manifest": manifest, "digest": digest}); err != nil {
+		t.Fatal(err)
+	}
+	rt.fullFor = 1
+
+	res, err := a.provision(context.Background(), map[string]any{"image": "r:1", "run_id": "run1"})
+	if err != nil || res["digest"] != digest {
+		t.Fatalf("provision %v %v", res, err)
+	}
+	if missing := a.Images.Missing([]string{sha([]byte("layer"))}); len(missing) != 1 {
+		t.Fatal("the cached image kept its disk space")
+	}
+}
+
+func TestAFullDiskAnswersDiskFullExactly(t *testing.T) {
+	a, rt, _ := agent(t)
+	rt.fullFor = 2
+	_, err := a.provision(context.Background(), map[string]any{"image": "r:1", "run_id": "run1"})
+	for _, full := range []error{err, &os.PathError{Op: "write", Path: "/x", Err: syscall.ENOSPC}} {
+		if got := wireError(full).Error(); got != "disk_full" {
+			t.Errorf("%v answers %q", full, got)
+		}
+	}
+	if got := wireError(errors.New("create: 500: boom")).Error(); got != "create: 500: boom" {
+		t.Errorf("another error answers %q", got)
 	}
 }

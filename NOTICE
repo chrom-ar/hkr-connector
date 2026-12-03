@@ -5,8 +5,12 @@ time (see runtime.Seccomp).
 
 Release builds carry crun (https://github.com/containers/crun), the
 version internal/bundled/crun/crun.lock pins, as an unmodified static
-binary from its GitHub release. crun is licensed under the GNU General
-Public License, version 2 or later; its source for that version is at
-https://github.com/containers/crun/releases (the tag named in the lock).
-The connector runs it as a separate program. This is to be confirmed by
-the licence review (part 2, item 6).
+binary from its GitHub release. The connector runs it as a separate
+program. crun is licensed under the GNU General Public License, version 2
+or later, and contains libraries under the GNU Lesser General Public
+License and others. Their source, and the recipe the binary was built
+with, are in crun-<version>-source.tar, attached to each release of the
+connector at https://github.com/chrom-ar/hkr-connector/releases.
+
+THIRD_PARTY_LICENSES, in every archive and package, has the licences of
+everything in the connector.

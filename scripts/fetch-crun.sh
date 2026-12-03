@@ -18,7 +18,7 @@ for arch in amd64 arm64; do
 		continue
 	fi
 	tmp="$out.download"
-	curl -fsSL -o "$tmp" "https://github.com/containers/crun/releases/download/$version/crun-$version-linux-$arch"
+	curl -fsSL -o "$tmp" "https://github.com/containers/crun/releases/download/$version/crun-$version-linux-$arch-disable-systemd"
 	got=$(sha256 "$tmp")
 	if [ "$got" != "$want" ]; then
 		rm -f "$tmp"

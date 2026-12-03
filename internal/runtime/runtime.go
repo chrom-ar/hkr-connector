@@ -159,6 +159,7 @@ func (e *Engine) Provision(ctx context.Context, s Spec) (Started, error) {
 	}
 	resp, err := e.do(ctx, http.MethodPost, "/containers/"+created.Id+"/start", nil, nil, nil)
 	if err != nil {
+		_ = e.Remove(context.WithoutCancel(ctx), created.Id)
 		return Started{}, fmt.Errorf("start: %w", err)
 	}
 	_ = resp.Body.Close()

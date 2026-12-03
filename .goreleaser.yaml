@@ -10,6 +10,7 @@ before:
   hooks:
     - go mod tidy -diff
     - make crun
+    - make third-party
 
 builds:
   - id: hkr-connector
@@ -36,10 +37,15 @@ archives:
       - CHANGELOG.md
       - LICENSE
       - NOTICE
+      - src: third_party/THIRD_PARTY_LICENSES
+        dst: .
+        strip_parent: true
       - packaging/hkr-connector.service
 
 checksum:
   name_template: checksums.txt
+  extra_files:
+    - glob: third_party/crun-*-source.tar
 
 nfpms:
   - id: hkr-connector
@@ -48,13 +54,19 @@ nfpms:
     homepage: https://github.com/chrom-ar/hkr-connector
     maintainer: Chroma <admin@chrom.ar>
     description: "Lets HKr test a network from the inside, over one outbound connection."
-    license: MIT
+    license: MIT AND GPL-2.0-or-later AND LGPL-2.1-or-later
     formats: [deb, rpm]
     file_name_template: "{{ .PackageName }}_{{ .Os }}_{{ .Arch }}{{ .ConventionalExtension }}"
     bindir: /usr/bin
     contents:
       - src: packaging/hkr-connector.service
         dst: /usr/lib/systemd/system/hkr-connector.service
+      - src: LICENSE
+        dst: /usr/share/doc/hkr-connector/LICENSE
+      - src: NOTICE
+        dst: /usr/share/doc/hkr-connector/NOTICE
+      - src: third_party/THIRD_PARTY_LICENSES
+        dst: /usr/share/doc/hkr-connector/THIRD_PARTY_LICENSES
     dependencies:
       - nftables
       - util-linux
@@ -72,3 +84,6 @@ release:
   github:
     owner: chrom-ar
     name: hkr-connector
+  # crun's source, which its licence has us offer with it.
+  extra_files:
+    - glob: third_party/crun-*-source.tar

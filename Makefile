@@ -5,13 +5,17 @@ TOOL      := go tool -modfile=tools/go.mod
 HOSTTOOL   = $$($(TOOL) -n $(1))
 PLATFORMS := linux/amd64 linux/arm64 darwin/arm64
 
-.PHONY: crun check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns build reproduce release release-check release-snapshot
+.PHONY: crun check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns build reproduce release release-check release-snapshot third-party
 
 check: crun fmt tidy vet staticcheck lint test vulncheck cross
 
 # The bundled runtime's crun, as internal/bundled/crun/crun.lock pins it.
 crun:
 	@scripts/fetch-crun.sh
+
+# The licences and sources a release carries for others' code.
+third-party:
+	@scripts/third-party.sh
 
 # Updates dependencies, test ones included, and the pinned tools to their
 # latest releases, then runs every check.

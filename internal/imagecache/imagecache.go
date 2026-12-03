@@ -120,6 +120,23 @@ func (c *Cache) Pin(digests []string) {
 	}
 }
 
+// Clear removes every blob, pinned or not.
+func (c *Cache) Clear() error {
+	entries, err := os.ReadDir(filepath.Join(c.dir, "blobs"))
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue // still arriving
+		}
+		if err := os.Remove(filepath.Join(c.dir, "blobs", e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // evict removes the least recently used unpinned blobs, never keep, until
 // the cache fits its limit.
 func (c *Cache) evict(keep string) error {

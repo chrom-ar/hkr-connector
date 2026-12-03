@@ -2,6 +2,7 @@
 /dist/
 /netplumb.test
 /bin/
+/third_party/
 /internal/bundled/crun/*/crun
 /bundled.test
 /docs/*

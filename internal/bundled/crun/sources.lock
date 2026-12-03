@@ -1,0 +1,10 @@
+17d04ba159fada1f1300a36b8afe869afb38bf1bbda28da052e83bb4bee20108 crun-1.31.tar.gz https://github.com/containers/crun/releases/download/1.31/crun-1.31.tar.gz
+0d621e562fd932ccf67b9660fb018e468a683d7b827541df27813228c996bb11 libcap-2.78.tar.xz https://www.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-2.78.tar.xz
+501f66c667225d53791b97e1d7cf85ab764c297d04881f60f38f451c4b0ee1be libseccomp-2.6.1.tar.gz https://github.com/seccomp/libseccomp/releases/download/v2.6.1/libseccomp-2.6.1.tar.gz
+3112c1f25d39eca661fe3fc663431e130cc6e2f900c081738317fba49d29e298 json-c-0.18-20240915.tar.gz https://github.com/json-c/json-c/archive/refs/tags/json-c-0.18-20240915.tar.gz
+a5338fe696395843543e6e09c85ccaf36614bf172c26fe8506191b7b930d2dae criu-4.1.1.tar.gz https://github.com/checkpoint-restore/criu/archive/refs/tags/v4.1.1.tar.gz
+465fdafd45992a956085a0efd83090e972231cdfb478b1fa30e70240f70e98f1 criu-4.1.1-rseq.patch https://github.com/checkpoint-restore/criu/commit/3f3acc3200a23140abaa32a2017ae159d3c2d02c.patch?full_index=1
+236700a311bdc290857e875329827152a2b5553c7e176d133ddee135a6771121 criu-4.1.1-a810faba.patch https://github.com/checkpoint-restore/criu/commit/a810faba33f43d61372741ed196eafd485546f83.patch?full_index=1
+cea46eeaa19c52924938b582c5d128a6ed3b6fb5b3f4677476a1781cc06e03f3 protobuf-c-1.5.2.tar.gz https://github.com/protobuf-c/protobuf-c/archive/refs/tags/v1.5.2.tar.gz
+37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667 glibc-2.44.tar.xz https://ftp.gnu.org/gnu/glibc/glibc-2.44.tar.xz
+b868359b8c5f52ff492611674bf1ac0e925529744bb7db805816a3b53a140d1a nixpkgs-1d060086d60cb76a40cf37109f979d88a5bd6396.tar.gz https://github.com/NixOS/nixpkgs/archive/1d060086d60cb76a40cf37109f979d88a5bd6396.tar.gz

@@ -447,5 +447,16 @@
     },
     "body_hex": "",
     "file": "res_image_missing.bin"
+  },
+  {
+    "name": "res_disk_full",
+    "header": {
+      "t": "res",
+      "id": 24,
+      "ok": false,
+      "err": "disk_full"
+    },
+    "body_hex": "",
+    "file": "res_disk_full.bin"
   }
 ]
