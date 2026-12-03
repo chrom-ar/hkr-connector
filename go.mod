@@ -4,8 +4,10 @@ go 1.27.4
 
 require (
 	github.com/coder/websocket v1.8.15
+	github.com/klauspost/compress v1.20.5
 	github.com/mdlayher/arp v0.0.0-20260923112748-e9ee4960293e
 	github.com/mdlayher/netlink v1.11.2
+	github.com/opencontainers/runtime-spec v1.3.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
 )

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"reflect"
@@ -26,6 +27,7 @@ type fakeRuntime struct {
 	state     string
 	failStart bool
 	loaded    []byte
+	noImage   bool
 }
 
 func (f *fakeRuntime) Provision(_ context.Context, s runtime.Spec) (runtime.Started, error) {
@@ -33,6 +35,9 @@ func (f *fakeRuntime) Provision(_ context.Context, s runtime.Spec) (runtime.Star
 	f.spec = s
 	if f.failStart {
 		return runtime.Started{}, errors.New("pull failed")
+	}
+	if f.noImage {
+		return runtime.Started{}, fmt.Errorf("create: %w", runtime.ErrImageMissing)
 	}
 	return runtime.Started{ID: "c0ffee"}, nil
 }
@@ -268,5 +273,14 @@ func TestImageLoadRefusesAManifestThatIsNotTheDigest(t *testing.T) {
 	_, err := a.imageLoad(context.Background(), map[string]any{"ref": "r:1", "manifest": manifest, "digest": sha([]byte("x"))})
 	if err == nil || err.Error() != "bad_manifest" || contains(rt.calls, "load") {
 		t.Fatalf("got %v, calls %v", err, rt.calls)
+	}
+}
+
+func TestProvisionAnswersImageMissingExactly(t *testing.T) {
+	a, rt, _ := agent(t)
+	rt.noImage = true
+	_, err := a.provision(context.Background(), map[string]any{"image": "hkr-runner:latest", "run_id": "run1"})
+	if err == nil || err.Error() != "image_missing" {
+		t.Fatalf("got %v, want exactly image_missing", err)
 	}
 }

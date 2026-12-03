@@ -22,7 +22,8 @@ jobs:
           go-version-file: go.mod
       - run: make check
 
-  # The boundary itself: namespaces, nftables and raw packet sockets, as root.
+  # The boundary itself: namespaces, nftables and raw packet sockets, and
+  # the bundled runtime, as root.
   boundary:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -32,5 +33,10 @@ jobs:
         with:
           go-version-file: go.mod
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq iproute2 nftables util-linux iputils-ping
+      - run: make crun
       - run: go test -c -tags netns -o netplumb.test ./internal/netplumb/
       - run: sudo ./netplumb.test -test.count=1 -test.v
+      # The bundled runtime, for real: crun, overlayfs and cgroup v2. Built
+      # without cgo, so the test binary runs inside the bare test image.
+      - run: CGO_ENABLED=0 go test -c -tags netns -o bundled.test ./internal/bundled/
+      - run: sudo ./bundled.test -test.count=1 -test.v

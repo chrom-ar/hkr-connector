@@ -40,10 +40,11 @@ func run(ctx context.Context, opts runOptions, state identity.State, key ed25519
 	if err := netplumb.Ready(); err != nil {
 		return err
 	}
-	engine, err := runtime.Detect()
+	engine, runtimeName, err := chooseRuntime(runtime.DefaultSockets(), filepath.Join(opts.stateDir, "runtime"))
 	if err != nil {
 		return err
 	}
+	slog.Info("toolbox runtime", "runtime", runtimeName)
 	images, err := imagecache.Open(filepath.Join(opts.stateDir, "images"), opts.imageCache)
 	if err != nil {
 		return err
@@ -93,7 +94,7 @@ func run(ctx context.Context, opts runOptions, state identity.State, key ed25519
 	client.Handler = handler{agent: a, damage: dmg}
 	client.OnReady = func(s *tunnel.Session) {
 		ex.Report(s)
-		_ = s.Send(hostFrame(engine.Name()), nil)
+		_ = s.Send(hostFrame(runtimeName), nil)
 		dmg.ReportAll()
 	}
 	client.OnExclusions = func(list []string) {

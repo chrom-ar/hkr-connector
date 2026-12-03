@@ -175,6 +175,9 @@ func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]
 	}
 
 	started, err := a.Runtime.Provision(ctx, spec)
+	if errors.Is(err, runtime.ErrImageMissing) {
+		return nil, runtime.ErrImageMissing
+	}
 	if err != nil {
 		return nil, err
 	}

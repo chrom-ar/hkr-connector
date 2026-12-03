@@ -9,6 +9,7 @@ project_name: hkr-connector
 before:
   hooks:
     - go mod tidy -diff
+    - make crun
 
 builds:
   - id: hkr-connector

@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/chrom-ar/hkr-connector/internal/bundled"
 	"github.com/chrom-ar/hkr-connector/internal/identity"
 	"github.com/chrom-ar/hkr-connector/internal/imagecache"
 	"github.com/chrom-ar/hkr-connector/internal/tunnel"
@@ -39,6 +40,8 @@ func main() {
 		err = runCmd(os.Args[2:])
 	case "status":
 		err = status(os.Args[2:])
+	case "toolbox-init":
+		err = bundled.RunInit(os.Args[2:])
 	case "version", "--version":
 		fmt.Println(Version)
 	default:

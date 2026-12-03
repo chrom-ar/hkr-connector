@@ -25,19 +25,31 @@ linters:
       # hand, write their own testdata, and ignore cleanup errors.
       - path: _test\.go
         linters: [gosec]
-        text: "G104|G114|G115|G122|G204|G304|G306|G404|G602|G703"
+        text: "G104|G114|G115|G122|G204|G301|G304|G306|G404|G602|G703"
       # Backoff jitter and ICMP echo ids: unpredictability is not needed.
       - path: internal/(tunnel/client|health/probe)\.go
         linters: [gosec]
         text: G404
-      # The state directory is the operator's --state-dir.
-      - path: internal/identity/identity\.go
+      # The state directory is the operator's --state-dir, and the bundled
+      # runtime lives under it.
+      - path: internal/(identity/identity|bundled/crun)\.go
         linters: [gosec]
         text: G304
       # ip, nft and nsenter, with argument lists the connector builds.
       - path: internal/netplumb/apply_linux\.go
         linters: [gosec]
         text: G204
+      # An image's own filesystem, under the runtime's directory: its
+      # directories keep the modes the image gives them.
+      - path: internal/bundled/(images|bundle)\.go
+        linters: [gosec]
+        text: "G301|G304"
+      # The bundled runtime: crun with the arguments it builds, init running
+      # the toolbox's own command, and bundle files under the state
+      # directory, the toolbox's hosts and resolv.conf world-readable.
+      - path: internal/bundled/(runtime|init)_linux\.go
+        linters: [gosec]
+        text: "G204|G304|G306|G702"
       # Docker's or Podman's Engine API, on the local socket.
       - path: internal/runtime/runtime\.go
         linters: [gosec]

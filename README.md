@@ -18,7 +18,9 @@ can read exactly what it does before you run it. See
 ## What you need
 
 - Linux 5.16 or later, amd64 or arm64.
-- Docker or Podman.
+- Docker or Podman, if you have them. Without either, the connector runs
+  the toolbox itself, with a runtime it carries (crun, pinned and checked),
+  which needs cgroup v2 and overlayfs, as current distributions have.
 - `iproute2`, `nftables` and `util-linux`, which most distributions ship.
 - Root, because it creates the toolbox's network and fences it.
 - Outbound HTTPS to HKr, and nothing else: the toolbox image comes through

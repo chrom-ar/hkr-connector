@@ -13,4 +13,6 @@
 - The connector needs one outbound connection and nothing else: HKr relays
   the toolbox image down it, checked blob by blob, and the run's archive
   goes up it to HKr, never straight to S3.
+- Docker or Podman are no longer required: without them, the connector
+  runs the toolbox with a runtime of its own, as isolated as with Docker.
 - Signed, reproducible releases, also as .deb and .rpm packages.

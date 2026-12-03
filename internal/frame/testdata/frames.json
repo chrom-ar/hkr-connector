@@ -436,5 +436,16 @@
     },
     "body_hex": "",
     "file": "req_provision_v2.bin"
+  },
+  {
+    "name": "res_image_missing",
+    "header": {
+      "t": "res",
+      "id": 23,
+      "ok": false,
+      "err": "image_missing"
+    },
+    "body_hex": "",
+    "file": "res_image_missing.bin"
   }
 ]

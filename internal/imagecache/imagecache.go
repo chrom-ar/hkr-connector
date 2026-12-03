@@ -234,7 +234,7 @@ func (c *Cache) writeArchive(w io.Writer, ref string, m Manifest) error {
 	if _, err := tw.Write(index); err != nil {
 		return err
 	}
-	for _, d := range slices.Compact(slices.Clone(m.Blobs())) {
+	for _, d := range m.Blobs() {
 		if err := c.addBlob(tw, name(d), d); err != nil {
 			return err
 		}

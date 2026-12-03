@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ type fakeEngine struct {
 	exit    int
 	loaded  []byte
 	loadErr string
+	noImage bool
 }
 
 func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +44,9 @@ func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"stream":"Loaded image: hkr-runner:1\n"}`))
+	case r.Method == http.MethodPost && path == "/containers/create" && f.noImage:
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"No such image: r/i:t"}`))
 	case r.Method == http.MethodPost && path == "/containers/create":
 		_ = json.NewDecoder(r.Body).Decode(&f.created)
 		w.WriteHeader(http.StatusCreated)
@@ -342,5 +347,13 @@ func TestNameFollowsTheSocket(t *testing.T) {
 		if got := onSocket(sock).Name(); got != want {
 			t.Errorf("%s: %q, want %q", sock, got, want)
 		}
+	}
+}
+
+func TestProvisionOfAMissingImageSaysSo(t *testing.T) {
+	e, f := engine(t)
+	f.noImage = true
+	if _, err := e.Provision(context.Background(), Spec{Image: "r/i:t", RunID: "run1"}); !errors.Is(err, ErrImageMissing) {
+		t.Fatalf("got %v, want ErrImageMissing", err)
 	}
 }

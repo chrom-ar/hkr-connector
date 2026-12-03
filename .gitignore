@@ -2,3 +2,5 @@
 /dist/
 /netplumb.test
 /bin/
+/internal/bundled/crun/*/crun
+/bundled.test

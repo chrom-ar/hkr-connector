@@ -197,3 +197,28 @@ func TestRemembersTheManifestDigestOfEachRef(t *testing.T) {
 		t.Fatalf("digest %q after reopening", got)
 	}
 }
+
+// A loader reads layers in manifest order, so a repeated layer, as empty
+// layers often are, is written each time.
+func TestArchiveWritesEveryLayerInOrder(t *testing.T) {
+	c := open(t, 1<<20)
+	config, empty := []byte("config"), []byte("empty")
+	put(t, c, config)
+	put(t, c, empty)
+	raw, digest := manifest(t, config, empty, empty)
+	m, _ := ParseManifest(raw, digest)
+	r, err := c.Archive("r:1", m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	var names []string
+	tr := tar.NewReader(r)
+	for h, err := tr.Next(); err == nil; h, err = tr.Next() {
+		names = append(names, h.Name)
+	}
+	layer := "blobs/" + strings.Replace(digestOf(empty), ":", "/", 1)
+	if len(names) != 4 || names[2] != layer || names[3] != layer {
+		t.Fatalf("entries %v", names)
+	}
+}

@@ -29,13 +29,19 @@ const (
 	MaxOutput = 8 << 20
 	// Truncated marks output cut at MaxOutput.
 	Truncated = "\n[hkr: output truncated]"
-	// LinkHost is how the toolbox reaches the connector's listeners.
-	LinkHost   = "hkr.link:100.127.255.1"
+	// LinkIP is the connector, from inside the toolbox.
+	LinkIP = "100.127.255.1"
+	// LinkHost is how the toolbox reaches the connector's listener.
+	LinkHost   = "hkr.link:" + LinkIP
 	apiVersion = "v1.41"
 )
 
+// ErrImageMissing is the image to start no longer being in the runtime,
+// say after its owner pruned it; HKr relays it again.
+var ErrImageMissing = errors.New("image_missing")
+
 // ErrNoRuntime is neither Docker nor Podman answering.
-var ErrNoRuntime = errors.New("no container runtime: install Docker or Podman (part 2 of the connector bundles one)")
+var ErrNoRuntime = errors.New("neither Docker nor Podman answers")
 
 //go:embed seccomp_default.json
 var seccompDefault []byte
@@ -49,13 +55,21 @@ type Engine struct {
 
 // Detect finds the host's Docker or Podman.
 func Detect() (*Engine, error) {
-	candidates := []string{"/var/run/docker.sock"}
-	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		candidates = append(candidates, path.Join(dir, "podman/podman.sock"))
-	}
-	candidates = append(candidates, "/run/podman/podman.sock")
+	return DetectIn(DefaultSockets())
+}
 
-	for _, sock := range candidates {
+// DefaultSockets are where Docker and Podman listen, in order of preference.
+func DefaultSockets() []string {
+	sockets := []string{"/var/run/docker.sock"}
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		sockets = append(sockets, path.Join(dir, "podman/podman.sock"))
+	}
+	return append(sockets, "/run/podman/podman.sock")
+}
+
+// DetectIn is the first engine that answers on one of sockets.
+func DetectIn(sockets []string) (*Engine, error) {
+	for _, sock := range sockets {
 		if _, err := os.Stat(sock); err != nil {
 			continue
 		}
@@ -137,6 +151,10 @@ func (e *Engine) Provision(ctx context.Context, s Spec) (Started, error) {
 	}
 	var created struct{ Id string }
 	if err := e.json(ctx, http.MethodPost, "/containers/create?name=hkr-"+url.QueryEscape(s.RunID), body, &created); err != nil {
+		var se *statusError
+		if errors.As(err, &se) && se.code == http.StatusNotFound {
+			return Started{}, fmt.Errorf("create: %w", ErrImageMissing)
+		}
 		return Started{}, fmt.Errorf("create: %w", err)
 	}
 	resp, err := e.do(ctx, http.MethodPost, "/containers/"+created.Id+"/start", nil, nil, nil)

@@ -5,9 +5,13 @@ TOOL      := go tool -modfile=tools/go.mod
 HOSTTOOL   = $$($(TOOL) -n $(1))
 PLATFORMS := linux/amd64 linux/arm64 darwin/arm64
 
-.PHONY: check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns build reproduce release release-check release-snapshot
+.PHONY: crun check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns build reproduce release release-check release-snapshot
 
-check: fmt tidy vet staticcheck lint test vulncheck cross
+check: crun fmt tidy vet staticcheck lint test vulncheck cross
+
+# The bundled runtime's crun, as internal/bundled/crun/crun.lock pins it.
+crun:
+	@scripts/fetch-crun.sh
 
 # Updates dependencies, test ones included, and the pinned tools to their
 # latest releases, then runs every check.
@@ -59,15 +63,16 @@ cross:
 netns-deps:
 	apt-get update -qq && apt-get install -y -qq iproute2 nftables util-linux iputils-ping curl
 
-netns:
+netns: crun
 	go test -tags netns -count=1 -v ./internal/netplumb/
+	CGO_ENABLED=0 go test -tags netns -count=1 -v ./internal/bundled/
 
-build:
+build: crun
 	CGO_ENABLED=0 go build -trimpath -o bin/hkr-connector ./cmd/hkr-connector
 
 # Rebuilds a release's binaries from its tag, byte for byte, to check them
 # against the published ones: git checkout v1.2.3 && make reproduce V=1.2.3
-reproduce:
+reproduce: crun
 	@test -n "$(V)" || { echo "usage: make reproduce V=1.2.3, on the tag v1.2.3"; exit 1; }
 	@for arch in amd64 arm64; do \
 		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath \
