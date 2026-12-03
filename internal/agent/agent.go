@@ -368,8 +368,22 @@ func (a *Agent) pin() {
 	a.Images.Pin(blobs)
 }
 
+// End removes every toolbox this connector started. Once HKr has revoked it,
+// nothing else will.
+func (a *Agent) End(ctx context.Context) {
+	list, err := a.Runtime.List(ctx, "hkr.connector", a.ConnectorID)
+	if err != nil {
+		slog.Error("could not look for toolboxes to remove", "error", err)
+	}
+	for _, c := range list {
+		a.cleanup(ctx, c.ID)
+	}
+}
+
 func (a *Agent) cleanup(ctx context.Context, id string) {
-	_ = a.Runtime.Remove(ctx, id)
+	if err := a.Runtime.Remove(ctx, id); err != nil {
+		slog.Error("could not remove the toolbox", "container", id, "error", err)
+	}
 	a.Net.Unplumb(ctx)
 	a.mu.Lock()
 	a.runID, a.address, a.image = "", netip.Prefix{}, ""

@@ -149,8 +149,8 @@ connector keeps its identity across upgrades.
 | `hkr-connector status` | Shows which network it serves and the HKr key it trusts |
 | `hkr-connector version` | Prints its version |
 
-**Revoking** it in HKr stops it at once; it exits with status 3, and
-systemd leaves it stopped.
+**Revoking** it in HKr stops it at once. It removes its toolbox and exits
+with status 3, and systemd leaves it stopped.
 
 ## What it enforces
 

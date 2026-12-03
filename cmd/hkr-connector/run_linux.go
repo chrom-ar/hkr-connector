@@ -115,7 +115,13 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 	}
 	go reporter.flushLoop(ctx)
 	go ex.loop(ctx)
-	return client.Run(ctx)
+	err = client.Run(ctx)
+	if errors.Is(err, tunnel.ErrRevoked) {
+		ectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		a.End(ectx)
+	}
+	return err
 }
 
 // hostFrame is what HKr needs to know of this machine: the toolbox image's

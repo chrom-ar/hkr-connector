@@ -322,3 +322,11 @@ func TestAFullDiskAnswersDiskFullExactly(t *testing.T) {
 		t.Errorf("another error answers %q", got)
 	}
 }
+
+func TestEndRemovesTheToolboxesAnEarlierProcessLeft(t *testing.T) {
+	a, rt, nw := agent(t)
+	a.End(context.Background())
+	if !reflect.DeepEqual(rt.calls, []string{"remove"}) || !reflect.DeepEqual(nw.calls, []string{"unplumb"}) {
+		t.Fatalf("runtime %v, network %v", rt.calls, nw.calls)
+	}
+}
