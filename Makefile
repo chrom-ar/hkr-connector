@@ -5,7 +5,7 @@ TOOL      := go tool -modfile=tools/go.mod
 HOSTTOOL   = $$($(TOOL) -n $(1))
 PLATFORMS := linux/amd64 linux/arm64 darwin/arm64
 
-.PHONY: crun check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns build reproduce release release-check release-snapshot third-party
+.PHONY: crun check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns build reproduce release release-check release-snapshot third-party fuzz
 
 check: crun fmt tidy vet staticcheck lint test vulncheck cross
 
@@ -51,6 +51,15 @@ lint:
 
 test:
 	go test -race ./...
+
+# Fuzzes each parser of untrusted input for FUZZTIME; `make test` runs only
+# their starting cases.
+FUZZTIME ?= 30s
+fuzz:
+	@for p in $(dir $(wildcard internal/*/fuzz_test.go)); do \
+		echo "fuzz $$p"; \
+		go test ./$$p -run '^$$' -fuzz . -fuzztime $(FUZZTIME) || exit 1; \
+	done
 
 vulncheck:
 	GOOS=linux $(call HOSTTOOL,govulncheck) ./...

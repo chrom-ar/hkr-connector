@@ -41,9 +41,8 @@ func Parse(p []byte, dst net.HardwareAddr) (Event, bool) {
 		if len(p) < 20 {
 			return Event{}, false
 		}
-		ihl := int(p[0]&0x0f) * 4
 		addr := netip.AddrFrom4([4]byte(p[16:20]))
-		return Event{addr, proto(p[9]), port(p, ihl, p[9]), dst}, true
+		return Event{addr, proto(p[9]), ipv4Port(p), dst}, true
 	case 6:
 		if len(p) < 40 {
 			return Event{}, false
@@ -66,6 +65,17 @@ func proto(n byte) string {
 		return "sctp"
 	}
 	return "ip"
+}
+
+// ipv4Port is 0 for a malformed header, and for any fragment but the first,
+// which carries no ports.
+func ipv4Port(p []byte) int {
+	headerLen := int(p[0]&0x0f) * 4
+	fragmentOffset := binary.BigEndian.Uint16(p[6:8]) & 0x1fff
+	if headerLen < 20 || fragmentOffset != 0 {
+		return 0
+	}
+	return port(p, headerLen, p[9])
 }
 
 func port(p []byte, at int, n byte) int {
