@@ -43,7 +43,7 @@ func writeFile(root, file string, contents []byte) error {
 	}
 	defer func() { _ = unix.Close(rootfd) }()
 	rel := path.Clean("/" + file)
-	parent, err := openat2(rootfd, path.Dir(rel), unix.O_PATH|unix.O_DIRECTORY, inRootFlags)
+	parent, err := mkdirInRoot(rootfd, path.Dir(rel))
 	if err != nil {
 		return fmt.Errorf("write %s: %w", file, err)
 	}
@@ -62,6 +62,32 @@ func writeFile(root, file string, contents []byte) error {
 		err = cerr
 	}
 	return err
+}
+
+// mkdirInRoot opens dir, absolute and clean, as the toolbox would see it,
+// making what is missing.
+func mkdirInRoot(rootfd int, dir string) (int, error) {
+	const flags = unix.O_PATH | unix.O_DIRECTORY
+	fd, err := openat2(rootfd, "/", flags, inRootFlags)
+	if err != nil {
+		return -1, err
+	}
+	walked := "/"
+	for _, comp := range splitPath(dir) {
+		walked = path.Join(walked, comp)
+		next, err := openat2(rootfd, walked, flags, inRootFlags)
+		if errors.Is(err, unix.ENOENT) {
+			if err = unix.Mkdirat(fd, comp, 0o755); err == nil || errors.Is(err, unix.EEXIST) {
+				next, err = openat2(rootfd, walked, flags, inRootFlags)
+			}
+		}
+		_ = unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
 }
 
 // copyIn unpacks a tar stream into dir, which must exist. No entry may

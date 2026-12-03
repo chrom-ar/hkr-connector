@@ -264,3 +264,23 @@ func TestCopyOutRefusesAFifo(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteFileMakesMissingDirectoriesInsideTheRoot(t *testing.T) {
+	root, host := rootWithLinks(t)
+	for file, lands := range map[string]string{
+		"/etc/opencode/deep/opencode.json": "etc/opencode/deep/opencode.json",
+		"/tmp/x/new/file":                  "etc/new/file",
+	} {
+		if err := writeFile(root, file, []byte("data")); err != nil {
+			t.Errorf("%s: %v", file, err)
+			continue
+		}
+		if raw, err := os.ReadFile(filepath.Join(root, lands)); err != nil || string(raw) != "data" {
+			t.Errorf("%s did not land at %s: %q %v", file, lands, raw, err)
+		}
+	}
+	_ = writeFile(root, "/hostlink/new/file", []byte("data"))
+	if _, err := os.Stat(filepath.Join(host, "new")); err == nil {
+		t.Fatal("made a directory on the host")
+	}
+}

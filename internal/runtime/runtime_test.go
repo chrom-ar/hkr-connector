@@ -255,7 +255,7 @@ func TestWriteFileNeverUsesShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(tr)
-	if h.Name != "x.conf" || !bytes.Equal(body, contents) {
+	if h.Name != "etc/hkr/x.conf" || !bytes.Equal(body, contents) {
 		t.Fatalf("archive %s %q", h.Name, body)
 	}
 }

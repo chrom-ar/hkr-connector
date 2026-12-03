@@ -278,7 +278,7 @@ func demux(r io.Reader, max int) ([]byte, error) {
 func (e *Engine) WriteFile(ctx context.Context, id, file string, contents []byte) error {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
-	if err := tw.WriteHeader(&tar.Header{Name: path.Base(file), Mode: 0o644, Size: int64(len(contents)), ModTime: time.Now()}); err != nil {
+	if err := tw.WriteHeader(&tar.Header{Name: strings.TrimPrefix(path.Clean("/"+file), "/"), Mode: 0o644, Size: int64(len(contents)), ModTime: time.Now()}); err != nil {
 		return err
 	}
 	if _, err := tw.Write(contents); err != nil {
@@ -287,7 +287,8 @@ func (e *Engine) WriteFile(ctx context.Context, id, file string, contents []byte
 	if err := tw.Close(); err != nil {
 		return err
 	}
-	return e.CopyIn(ctx, id, path.Dir(file), &buf)
+	// From the root, the engine makes the directories that are missing.
+	return e.CopyIn(ctx, id, "/", &buf)
 }
 
 // CopyIn unpacks a tar stream into dir.
