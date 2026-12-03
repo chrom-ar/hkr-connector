@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,8 @@ type fakeEngine struct {
 	loadErr string
 	noImage bool
 	noStart bool
+	podman  bool
+	seccomp []byte // the profile, when it came as a file
 }
 
 func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
@@ -36,6 +39,10 @@ func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/v1.41")
 
 	switch {
+	case path == "/_ping":
+		if f.podman {
+			w.Header().Set("Libpod-Buildah-Version", "1.42.0")
+		}
 	case r.Method == http.MethodPost && path == "/images/load":
 		if r.Header.Get("Content-Type") == "application/x-tar" {
 			f.loaded, _ = io.ReadAll(r.Body)
@@ -50,6 +57,7 @@ func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"message":"No such image: r/i:t"}`))
 	case r.Method == http.MethodPost && path == "/containers/create":
 		_ = json.NewDecoder(r.Body).Decode(&f.created)
+		f.seccomp, _ = os.ReadFile(seccompOpt(f.created))
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"Id":"c0ffee"}`))
 	case r.Method == http.MethodPost && path == "/containers/c0ffee/start" && f.noStart:
@@ -77,6 +85,16 @@ func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// seccompOpt is the seccomp option a container was created with.
+func seccompOpt(created map[string]any) string {
+	for _, o := range created["HostConfig"].(map[string]any)["SecurityOpt"].([]any) {
+		if v, ok := strings.CutPrefix(o.(string), "seccomp="); ok {
+			return v
+		}
+	}
+	return ""
 }
 
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
@@ -344,15 +362,33 @@ func slicesContains(list []string, s string) bool {
 	return false
 }
 
-func TestNameFollowsTheSocket(t *testing.T) {
-	for sock, want := range map[string]string{
-		"/var/run/docker.sock":              "docker",
-		"/run/podman/podman.sock":           "podman",
-		"/run/user/1000/podman/podman.sock": "podman",
-	} {
-		if got := onSocket(sock).Name(); got != want {
-			t.Errorf("%s: %q, want %q", sock, got, want)
+func TestNameIsTheEngineThatAnswers(t *testing.T) {
+	for _, podman := range []bool{false, true} {
+		e, f := engine(t)
+		f.podman = podman
+		if err := e.ping(context.Background()); err != nil {
+			t.Fatal(err)
 		}
+		if got := e.Name(); (got == "podman") != podman {
+			t.Errorf("podman %v: %q", podman, got)
+		}
+	}
+}
+
+func TestPodmanReadsTheSeccompProfileFromAFile(t *testing.T) {
+	e, f := engine(t)
+	f.podman = true
+	if err := e.ping(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Provision(context.Background(), Spec{Image: "r/i:t", RunID: "run1"}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(f.seccomp, Seccomp()) {
+		t.Fatalf("podman read %d bytes from %.80s", len(f.seccomp), seccompOpt(f.created))
+	}
+	if _, err := os.Stat(seccompOpt(f.created)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the file is still there: %v", err)
 	}
 }
 

@@ -50,7 +50,7 @@ var seccompDefault []byte
 type Engine struct {
 	base   string
 	client *http.Client
-	Socket string
+	podman bool
 }
 
 // Detect finds the host's Docker or Podman.
@@ -91,23 +91,25 @@ func onSocket(sock string) *Engine {
 			return d.DialContext(ctx, "unix", sock)
 		},
 	}
-	return &Engine{base: "http://engine/" + apiVersion, client: &http.Client{Transport: transport}, Socket: sock}
+	return &Engine{base: "http://engine/" + apiVersion, client: &http.Client{Transport: transport}}
 }
 
-// Name is "podman" or "docker", from the socket the engine answers on.
+// Name is "podman" or "docker".
 func (e *Engine) Name() string {
-	if strings.Contains(e.Socket, "podman") {
+	if e.podman {
 		return "podman"
 	}
 	return "docker"
 }
 
+// ping also learns which engine answers: Podman can be behind docker.sock.
 func (e *Engine) ping(ctx context.Context) error {
 	resp, err := e.do(ctx, http.MethodGet, "/_ping", nil, nil, nil)
 	if err != nil {
 		return err
 	}
 	_ = resp.Body.Close()
+	e.podman = resp.Header.Get("Libpod-Buildah-Version") != ""
 	return nil
 }
 
@@ -133,6 +135,11 @@ func (e *Engine) Provision(ctx context.Context, s Spec) (Started, error) {
 	for _, kv := range s.Env {
 		env = append(env, kv[0]+"="+kv[1])
 	}
+	seccomp, done, err := e.seccompProfile()
+	if err != nil {
+		return Started{}, fmt.Errorf("seccomp profile: %w", err)
+	}
+	defer done()
 	body := map[string]any{
 		"Image":      s.Image,
 		"Env":        env,
@@ -144,7 +151,7 @@ func (e *Engine) Provision(ctx context.Context, s Spec) (Started, error) {
 			// The runner's set, less NET_ADMIN: the agent cannot touch the
 			// rules that fence it. NET_RAW for scanning and L2 work.
 			"CapAdd":      []string{"NET_RAW", "CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "KILL"},
-			"SecurityOpt": []string{"seccomp=" + string(Seccomp()), "no-new-privileges"},
+			"SecurityOpt": []string{"seccomp=" + seccomp, "no-new-privileges"},
 			"ExtraHosts":  []string{LinkHost},
 			"Init":        true,
 		},
@@ -164,6 +171,27 @@ func (e *Engine) Provision(ctx context.Context, s Spec) (Started, error) {
 	}
 	_ = resp.Body.Close()
 	return Started{ID: created.Id}, nil
+}
+
+// seccompProfile is the profile as the engine takes it: Docker wants its
+// text, and Podman 5 and older only the path of a file, read while it
+// creates the container. done removes that file.
+func (e *Engine) seccompProfile() (profile string, done func(), err error) {
+	if !e.podman {
+		return string(Seccomp()), func() {}, nil
+	}
+	f, err := os.CreateTemp("", "hkr-seccomp-*.json")
+	if err != nil {
+		return "", nil, err
+	}
+	done = func() { _ = os.Remove(f.Name()) }
+	_, err = f.Write(Seccomp())
+	// A rootless Podman reads it as another user.
+	if err = errors.Join(err, f.Chmod(0o644), f.Close()); err != nil {
+		done()
+		return "", nil, err
+	}
+	return f.Name(), done, nil
 }
 
 // Load loads an image from a `docker save` tarball.
