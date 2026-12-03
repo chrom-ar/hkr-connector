@@ -3,7 +3,8 @@ package tunnel
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mlkem"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/chrom-ar/hkr-connector/internal/frame"
 	"github.com/chrom-ar/hkr-connector/internal/identity"
+	"github.com/chrom-ar/hkr-connector/internal/identity/identitytest"
 	"github.com/chrom-ar/hkr-connector/internal/seal"
 )
 
@@ -27,10 +29,10 @@ import (
 // test drive the socket after `ready`.
 type fakeHKr struct {
 	t       *testing.T
-	key     ed25519.PrivateKey
+	key     identity.Key
 	srv     *httptest.Server
 	ready   chan *peer
-	clients ed25519.PublicKey
+	clients identity.PublicKey
 }
 
 // peer is HKr's end of one connection, sealing and opening like HKr does.
@@ -39,8 +41,8 @@ type peer struct {
 	outbound, inbound *seal.Stream
 }
 
-func newFakeHKr(t *testing.T, clientPub ed25519.PublicKey) *fakeHKr {
-	_, key, _ := ed25519.GenerateKey(nil)
+func newFakeHKr(t *testing.T, clientPub identity.PublicKey) *fakeHKr {
+	key, _ := identity.NewKey()
 	f := &fakeHKr{t: t, key: key, ready: make(chan *peer, 4), clients: clientPub}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
@@ -56,23 +58,23 @@ func (f *fakeHKr) serve(w http.ResponseWriter, r *http.Request) {
 	ctx := context.Background()
 	p := &peer{Conn: c}
 	h, _ := f.read(ctx, p)
-	eph, _ := identity.NewEphemeral()
+	serverEph, secret := identitytest.Answer(f.t, frame.String(h, "client_eph"))
 	tr := identity.Transcript{
-		ConnectorID: "c1",
-		ClientNonce: frame.String(h, "client_nonce"),
-		ServerNonce: identity.Nonce(),
-		ClientEph:   frame.String(h, "client_eph"),
-		ServerEph:   identity.EncodeEphemeral(eph.PublicKey()),
+		ConnectorID:     "c1",
+		ClientNonce:     frame.String(h, "client_nonce"),
+		ServerNonce:     identity.Nonce(),
+		ClientEph:       frame.String(h, "client_eph"),
+		ServerEph:       serverEph,
+		ClientPublicKey: f.clients.String(), ServerPublicKey: f.key.Public().String(),
 	}
-	sig := ed25519.Sign(f.key, tr.Message("server"))
-	f.write(ctx, p, frame.Header{"t": "challenge", "server_nonce": tr.ServerNonce, "server_eph": tr.ServerEph, "server_sig": b64(sig)}, nil)
+	sig, _ := f.key.Sign(tr.Message("server"))
+	f.write(ctx, p, frame.Header{"t": "challenge", "server_nonce": tr.ServerNonce, "server_eph": tr.ServerEph, "server_sig": sig}, nil)
 	h, _ = f.read(ctx, p)
-	raw, _ := unb64(frame.String(h, "client_sig"))
-	if !ed25519.Verify(f.clients, tr.Message("client"), raw) {
+	if !f.clients.Verify(tr.Message("client"), frame.String(h, "client_sig")) {
 		c.Close(4001, "auth")
 		return
 	}
-	keys, err := tr.Keys(eph, tr.ClientEph)
+	keys, err := tr.Keys(secret)
 	if err != nil {
 		c.Close(4001, "auth")
 		return
@@ -149,14 +151,14 @@ func (echoHandler) Handle(ctx context.Context, r *Request) {
 }
 
 func client(t *testing.T, url string) (*Client, *fakeHKr) {
-	pub, priv, _ := ed25519.GenerateKey(nil)
-	f := newFakeHKr(t, pub)
+	key, _ := identity.NewKey()
+	f := newFakeHKr(t, key.Public())
 	if url == "" {
 		url = f.url()
 	}
 	c := &Client{
-		State:   identity.State{ConnectorID: "c1", ServerPublicKey: f.key.Public().(ed25519.PublicKey), SocketURL: url},
-		Key:     priv,
+		State:   identity.State{ConnectorID: "c1", ServerPublicKey: f.key.Public(), SocketURL: url},
+		Key:     key,
 		Handler: echoHandler{},
 		Version: "test",
 	}
@@ -186,7 +188,7 @@ func TestAnswersAReq(t *testing.T) {
 
 func TestRefusesAServerItDidNotPin(t *testing.T) {
 	c, f := client(t, "")
-	_, other, _ := ed25519.GenerateKey(nil)
+	other, _ := identity.NewKey()
 	f.key = other
 	done := run(t, c)
 
@@ -446,8 +448,8 @@ func TestClosesWithBadMACOnATamperedFrame(t *testing.T) {
 }
 
 func TestRefusesALowOrderEphemeralKey(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(nil)
-	_, serverKey, _ := ed25519.GenerateKey(nil)
+	key, _ := identity.NewKey()
+	serverKey, _ := identity.NewKey()
 	authed := make(chan bool, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, nil)
@@ -461,19 +463,22 @@ func TestRefusesALowOrderEphemeralKey(t *testing.T) {
 			ClientNonce: frame.String(h, "client_nonce"),
 			ServerNonce: identity.Nonce(),
 			ClientEph:   frame.String(h, "client_eph"),
-			ServerEph:   b64(make([]byte, 32)),
+			// An all-zero X25519 key; the ML-KEM half has the right length.
+			ServerEph:       base64.StdEncoding.EncodeToString(make([]byte, 32+mlkem.CiphertextSize768)),
+			ClientPublicKey: key.Public().String(), ServerPublicKey: serverKey.Public().String(),
 		}
+		sig, _ := serverKey.Sign(tr.Message("server"))
 		b, _ := frame.Encode(frame.Header{"t": "challenge", "server_nonce": tr.ServerNonce, "server_eph": tr.ServerEph,
-			"server_sig": b64(ed25519.Sign(serverKey, tr.Message("server")))}, nil)
+			"server_sig": sig}, nil)
 		_ = ws.Write(r.Context(), websocket.MessageBinary, b)
 		h, _, err = p.read(r.Context())
 		authed <- err == nil && frame.String(h, "t") == "auth"
 	}))
 	t.Cleanup(srv.Close)
 	c := &Client{
-		State: identity.State{ConnectorID: "c1", ServerPublicKey: serverKey.Public().(ed25519.PublicKey),
+		State: identity.State{ConnectorID: "c1", ServerPublicKey: serverKey.Public(),
 			SocketURL: "ws" + strings.TrimPrefix(srv.URL, "http")},
-		Key: priv, Handler: echoHandler{}, Version: "test",
+		Key: key, Handler: echoHandler{}, Version: "test",
 	}
 	run(t, c)
 

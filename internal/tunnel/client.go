@@ -5,8 +5,6 @@ package tunnel
 
 import (
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -49,7 +47,7 @@ type Handler interface {
 // Client keeps a Session up, reconnecting with backoff.
 type Client struct {
 	State   identity.State
-	Key     ed25519.PrivateKey
+	Key     identity.Key
 	Handler Handler
 	Version string
 	// HTTPClient dials the socket; its transport honours HTTPS_PROXY.
@@ -186,13 +184,14 @@ func (c *Client) handshake(ctx context.Context, ws *websocket.Conn) (identity.Se
 		return identity.SessionKeys{}, err
 	}
 	t := identity.Transcript{
-		ConnectorID: c.State.ConnectorID,
-		ClientNonce: identity.Nonce(),
-		ClientEph:   identity.EncodeEphemeral(eph.PublicKey()),
+		ConnectorID:     c.State.ConnectorID,
+		ClientNonce:     identity.Nonce(),
+		ClientEph:       eph.Public(),
+		ClientPublicKey: c.Key.Public().String(), ServerPublicKey: c.State.ServerPublicKey.String(),
 	}
 	if err := writePlain(hctx, ws, frame.Header{
 		"t": "hello", "connector_id": t.ConnectorID, "client_nonce": t.ClientNonce,
-		"client_eph": t.ClientEph, "version": c.Version, "proto": protocolVersion,
+		"client_eph": t.ClientEph, "version": c.Version, "proto": identity.Protocol,
 	}); err != nil {
 		return identity.SessionKeys{}, err
 	}
@@ -205,22 +204,23 @@ func (c *Client) handshake(ctx context.Context, ws *websocket.Conn) (identity.Se
 	}
 	t.ServerNonce = frame.String(h, "server_nonce")
 	t.ServerEph = frame.String(h, "server_eph")
-	if err := identity.VerifyServer(c.State.ServerPublicKey, t, frame.String(h, "server_sig")); err != nil {
-		return identity.SessionKeys{}, err
+	if !c.State.ServerPublicKey.Verify(t.Message("server"), frame.String(h, "server_sig")) {
+		return identity.SessionKeys{}, errors.New("HKr's signature does not match the pinned key; refusing to connect")
 	}
-	keys, err := t.Keys(eph, t.ServerEph)
+	secret, err := eph.Secret(t.ServerEph)
 	if err != nil {
 		return identity.SessionKeys{}, err
 	}
-	if err := writePlain(hctx, ws, frame.Header{"t": "auth", "client_sig": identity.SignClient(c.Key, t)}); err != nil {
+	keys, err := t.Keys(secret)
+	if err != nil {
 		return identity.SessionKeys{}, err
 	}
-	return keys, nil
+	sig, err := c.Key.Sign(t.Message("client"))
+	if err != nil {
+		return identity.SessionKeys{}, err
+	}
+	return keys, writePlain(hctx, ws, frame.Header{"t": "auth", "client_sig": sig})
 }
-
-// protocolVersion is the wire protocol this connector speaks; HKr refuses
-// any other.
-const protocolVersion = 2
 
 func expectReady(ctx context.Context, ws *websocket.Conn, inbound *seal.Stream) (frame.Header, error) {
 	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -297,7 +297,3 @@ func closeError(err error) error {
 	}
 	return err
 }
-
-func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
-
-func unb64(s string) ([]byte, error) { return base64.StdEncoding.DecodeString(s) }

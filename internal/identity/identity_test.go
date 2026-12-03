@@ -1,7 +1,6 @@
 package identity
 
 import (
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -14,23 +13,20 @@ import (
 )
 
 func TestRefusesUnpinnedServer(t *testing.T) {
-	v := loadV2Vectors(t)
-	tr, _, _ := v2Transcript(t, v)
-	other, _, _ := ed25519.GenerateKey(nil)
+	v := loadVectors(t)
+	other, _ := NewKey()
 
-	if err := VerifyServer(other, tr, v.ServerSig); err == nil {
+	if other.Public().Verify(v.transcript().Message("server"), v.ServerSig) {
 		t.Fatal("a signature by a key other than the pinned one verified")
 	}
 }
 
-func TestServerSignatureIsNotAClientOne(t *testing.T) {
-	v := loadV2Vectors(t)
-	tr, _, _ := v2Transcript(t, v)
-	clientPub, _ := base64.StdEncoding.DecodeString(v.ClientPublicKey)
-	clientSig, _ := base64.StdEncoding.DecodeString(v.ClientSig)
-
-	if ed25519.Verify(clientPub, tr.Message("server"), clientSig) {
-		t.Fatal("the client's signature passed as the server's")
+func TestAnOlderIdentityMustEnrollAgain(t *testing.T) {
+	dir := t.TempDir()
+	_ = SaveState(dir, State{ConnectorID: "c1", ServerPublicKey: make([]byte, 32)})
+	_ = os.WriteFile(filepath.Join(dir, KeyFile), make([]byte, 32), 0o600)
+	if _, _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "enroll again") {
+		t.Fatalf("got %v", err)
 	}
 }
 
@@ -42,7 +38,7 @@ func TestNonceIs64LowercaseHex(t *testing.T) {
 }
 
 func TestEnrollWritesStateWith0600(t *testing.T) {
-	serverPub, _, _ := ed25519.GenerateKey(nil)
+	server, _ := NewKey()
 	var got map[string]string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,7 +51,7 @@ func TestEnrollWritesStateWith0600(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"connector_id":      "c1",
-			"server_public_key": base64.StdEncoding.EncodeToString(serverPub),
+			"server_public_key": server.Public().String(),
 			"socket_url":        "wss://hkr.test/api/connector/v1/socket",
 			"engagement": map[string]any{
 				"id": "e1", "name": "HQ", "root_domain": "corp.internal",
@@ -74,7 +70,7 @@ func TestEnrollWritesStateWith0600(t *testing.T) {
 	if got["token"] != "tok" || got["hostname"] != "probe-1" {
 		t.Fatalf("enroll body %v", got)
 	}
-	if key, _ := base64.StdEncoding.DecodeString(got["public_key"]); len(key) != ed25519.PublicKeySize {
+	if key, _ := base64.StdEncoding.DecodeString(got["public_key"]); len(key) != publicKeySize {
 		t.Fatalf("public key %q", got["public_key"])
 	}
 	if state.ConnectorID != "c1" || state.Engagement.RootDomain != "corp.internal" {
@@ -92,7 +88,7 @@ func TestEnrollWritesStateWith0600(t *testing.T) {
 	}
 
 	loaded, key, err := Load(dir)
-	if err != nil || loaded.ConnectorID != "c1" || len(key) != ed25519.PrivateKeySize {
+	if err != nil || loaded.ConnectorID != "c1" || got["public_key"] != key.Public().String() {
 		t.Fatalf("load: %+v %v", loaded, err)
 	}
 }

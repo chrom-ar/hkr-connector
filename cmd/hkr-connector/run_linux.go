@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -36,7 +35,7 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/violations"
 )
 
-func run(ctx context.Context, opts runOptions, state identity.State, key ed25519.PrivateKey) error {
+func run(ctx context.Context, opts runOptions, state identity.State, key identity.Key) error {
 	if err := netplumb.Ready(); err != nil {
 		return err
 	}

@@ -6,6 +6,8 @@
   one outbound connection, inside a boundary it enforces and reports:
   every private segment the machine is on, minus what you excluded.
 - Every frame between the connector and HKr is authenticated.
+- The connector and HKr prove their identities with post-quantum signatures
+  as well as classical ones.
 - Excluded hosts are refused by hardware address too, and edits to the
   exclusions in HKr reach a running connector.
 - Damage control paces or halts a host that degrades under the test.
