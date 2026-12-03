@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -51,6 +52,22 @@ func TestForwardsIngestPath(t *testing.T) {
 	}
 	if up.gotPath != "/api/runs/r1/events" || up.gotHeader.Get("Authorization") != "Bearer tok" || up.gotBody != `{"events":[]}` {
 		t.Fatalf("forwarded %q %v %q", up.gotPath, up.gotHeader, up.gotBody)
+	}
+}
+
+func TestAModelCallKeepsItsHeaders(t *testing.T) {
+	up := &fakeUp{}
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/runs/r1/model/v1/messages", strings.NewReader("{}"))
+	want := http.Header{
+		"X-Api-Key":         {"tok"},
+		"Anthropic-Version": {"2023-06-01"},
+		"Anthropic-Beta":    {"one", "two"},
+	}
+	req.Header = want.Clone()
+	req.Header.Set("Cookie", "left behind")
+	serve(HTTP(func() Upstream { return up }), req)
+	if !reflect.DeepEqual(up.gotHeader, want) {
+		t.Fatalf("forwarded %v, want %v", up.gotHeader, want)
 	}
 }
 

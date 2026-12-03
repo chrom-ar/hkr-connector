@@ -26,7 +26,12 @@ type Upstream interface {
 	HTTPStream(ctx context.Context, method, path string, h http.Header, body io.Reader) (*http.Response, error)
 }
 
-var forwarded = []string{"Authorization", "Content-Type", "Accept", "Content-Encoding"}
+// forwarded are the headers HKr takes. Anthropic's clients authenticate with
+// X-Api-Key alone.
+var forwarded = []string{
+	"Authorization", "X-Api-Key", "Anthropic-Version", "Anthropic-Beta",
+	"Content-Type", "Accept", "Content-Encoding",
+}
 
 var errTooLarge = errors.New("request body too large to forward")
 
@@ -73,8 +78,8 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h handler) forward(r *http.Request, u Upstream) (*http.Response, error) {
 	header := http.Header{}
 	for _, k := range forwarded {
-		if v := r.Header.Get(k); v != "" {
-			header.Set(k, v)
+		if vs := r.Header.Values(k); len(vs) > 0 {
+			header[k] = vs
 		}
 	}
 	path := r.URL.Path
