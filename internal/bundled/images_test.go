@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -295,5 +296,29 @@ func TestCleanRemovesInterruptedLoads(t *testing.T) {
 func TestGetOfAnImageNeverLoadedIsImageMissing(t *testing.T) {
 	if _, err := (&Images{Dir: t.TempDir()}).Get("r:1"); !errors.Is(err, runtime.ErrImageMissing) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestAWhiteoutCannotNameItsOwnDirectoryOrTheOneAbove(t *testing.T) {
+	for _, name := range []string{"a/.wh.", "a/.wh..", "a/.wh..."} {
+		imgs := &Images{Dir: t.TempDir()}
+		_, err := load(t, imgs, "r:1", []entry{{Name: "keep", Body: "x"}, {Name: "a/"}, {Name: "a/keep", Body: "x"}}, []entry{{Name: name}})
+		if err == nil || !strings.Contains(err.Error(), "whiteout") {
+			t.Errorf("%s: loaded, or failed otherwise: %v", name, err)
+		}
+	}
+}
+
+func TestLoadingAgainMakesAnImageTheNewest(t *testing.T) {
+	imgs := &Images{Dir: t.TempDir()}
+	again, _ := load(t, imgs, "r:1", []entry{{Name: "f", Body: "1"}})
+	_, _ = load(t, imgs, "r:2", []entry{{Name: "f", Body: "2"}})
+	_, _ = load(t, imgs, "r:1", []entry{{Name: "f", Body: "1"}})
+
+	if err := imgs.Prune(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(again.Rootfs); err != nil {
+		t.Fatal("the image just loaded again was pruned")
 	}
 }

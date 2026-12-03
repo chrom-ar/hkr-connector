@@ -35,6 +35,7 @@ const (
 // change.
 type exclusions struct {
 	scope   *scope.Scope
+	ifaces  []string // as runOptions has them
 	gateway netip.Addr
 	table   *neighbours.Table
 	client  *tunnel.Client
@@ -52,8 +53,8 @@ type exclusions struct {
 	refenced func(context.Context)
 }
 
-func newExclusions(sc *scope.Scope, gateway netip.Addr, client *tunnel.Client) *exclusions {
-	return &exclusions{scope: sc, gateway: gateway, table: neighbours.NewTable(), client: client}
+func newExclusions(sc *scope.Scope, ifaces []string, gateway netip.Addr, client *tunnel.Client) *exclusions {
+	return &exclusions{scope: sc, ifaces: ifaces, gateway: gateway, table: neighbours.NewTable(), client: client}
 }
 
 func (e *exclusions) hosts() []boundary.ExcludedHost {
@@ -172,7 +173,7 @@ func (e *exclusions) refresh(ctx context.Context, probe bool) {
 // probeTargets groups the addresses to probe by the interface on their
 // segment.
 func (e *exclusions) probeTargets() map[string][]netip.Addr {
-	ifaces, err := boundary.Host()
+	ifaces, err := boundary.Host(e.ifaces)
 	if err != nil {
 		return nil
 	}

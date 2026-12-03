@@ -140,3 +140,17 @@ func TestAMACSharedWithScopeOrTheGatewayIsNotDropped(t *testing.T) {
 		t.Fatalf("dropped %v", got)
 	}
 }
+
+func TestOnlyKeepsTheNamedInterfaces(t *testing.T) {
+	b := Discover(Only(ifaces(), []string{"eth1"}), nil)
+
+	if !reflect.DeepEqual(b.Segments, []netip.Prefix{p("192.168.7.0/24")}) {
+		t.Fatalf("segments %v", b.Segments)
+	}
+	if b.Allows(netip.MustParseAddr("10.0.0.8")) {
+		t.Fatal("reaches a segment of an interface left out")
+	}
+	if got := Only(ifaces(), nil); !reflect.DeepEqual(got, ifaces()) {
+		t.Fatalf("no names kept %v, want every interface", got)
+	}
+}

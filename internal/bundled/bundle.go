@@ -1,7 +1,6 @@
 package bundled
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	goruntime "runtime"
@@ -143,65 +142,94 @@ func HostsFile(hostname string) string {
 }
 
 // imageUser resolves the image's USER, as Docker does: uid or name, with
-// an optional uid or group name after ":".
+// an optional gid or group name after ":". Without one, the user's groups
+// are those the image lists them in.
 func imageUser(img Image) (specs.User, error) {
 	name, group, hasGroup := strings.Cut(img.User, ":")
 	if name == "" {
 		name = "0"
 	}
-	uid, gid, err := lookup(img.Rootfs, "/etc/passwd", name, 2, 3)
+	uid, account, err := lookup(img.Rootfs, "/etc/passwd", name)
 	if err != nil {
 		return specs.User{}, fmt.Errorf("image user %q: %w", img.User, err)
 	}
 	if hasGroup {
-		if gid, _, err = lookup(img.Rootfs, "/etc/group", group, 2, -1); err != nil {
+		gid, _, err := lookup(img.Rootfs, "/etc/group", group)
+		if err != nil {
 			return specs.User{}, fmt.Errorf("image group %q: %w", group, err)
 		}
+		return specs.User{UID: uid, GID: gid, AdditionalGids: []uint32{gid}}, nil
 	}
-	return specs.User{UID: uid, GID: gid}, nil
+	if account == nil {
+		return specs.User{UID: uid, AdditionalGids: []uint32{0}}, nil
+	}
+	gid, err := number(account, 3)
+	if err != nil {
+		return specs.User{}, fmt.Errorf("image user %q: %w", img.User, err)
+	}
+	return specs.User{UID: uid, GID: gid, AdditionalGids: append([]uint32{gid}, memberships(img.Rootfs, account[0])...)}, nil
 }
 
-// lookup finds name, or takes it as a number, in an /etc/passwd-style file
-// of the image, answering its idField and gidField (-1 for none).
-func lookup(root, file, name string, idField, gidField int) (id, gid uint32, err error) {
-	if n, err := strconv.ParseUint(name, 10, 32); err == nil {
-		id = uint32(n)
-		if gidField < 0 {
-			return id, 0, nil
-		}
-		_, gid, _ = lookupBy(root, file, func(f []string) bool { return f[idField] == name }, idField, gidField)
-		return id, gid, nil
+// lookup finds the id and record of name, itself a name or an id, in an
+// /etc/passwd-style file of the image. An id needs no record.
+func lookup(root, file, name string) (uint32, []string, error) {
+	field := 0
+	id, notID := strconv.ParseUint(name, 10, 32)
+	if notID == nil {
+		field = 2
 	}
-	return lookupBy(root, file, func(f []string) bool { return f[0] == name }, idField, gidField)
+	all, err := records(root, file)
+	if i := slices.IndexFunc(all, func(r []string) bool { return r[field] == name }); i >= 0 {
+		found, err := number(all[i], 2)
+		return found, all[i], err
+	}
+	if notID == nil {
+		return uint32(id), nil, nil
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	return 0, nil, fmt.Errorf("not in the image's %s", file)
 }
 
-func lookupBy(root, file string, match func([]string) bool, idField, gidField int) (uint32, uint32, error) {
-	path, err := resolveInRoot(root, file, false)
-	if err != nil {
-		return 0, 0, err
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer func() { _ = f.Close() }()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		fields := strings.Split(sc.Text(), ":")
-		if len(fields) <= max(idField, gidField) || !match(fields) {
-			continue
-		}
-		id, err := strconv.ParseUint(fields[idField], 10, 32)
-		if err != nil {
-			return 0, 0, err
-		}
-		var gid uint64
-		if gidField >= 0 {
-			if gid, err = strconv.ParseUint(fields[gidField], 10, 32); err != nil {
-				return 0, 0, err
+// memberships are the groups that list user as a member.
+func memberships(root, user string) []uint32 {
+	var out []uint32
+	groups, _ := records(root, "/etc/group")
+	for _, g := range groups {
+		if len(g) > 3 && slices.Contains(strings.Split(g[3], ","), user) {
+			if gid, err := number(g, 2); err == nil {
+				out = append(out, gid)
 			}
 		}
-		return uint32(id), uint32(gid), nil
 	}
-	return 0, 0, fmt.Errorf("not in the image's %s", file)
+	return out
+}
+
+func number(record []string, field int) (uint32, error) {
+	if field >= len(record) {
+		return 0, fmt.Errorf("%s: too few fields", record[0])
+	}
+	n, err := strconv.ParseUint(record[field], 10, 32)
+	return uint32(n), err
+}
+
+// records are the lines of an /etc/passwd-style file of the image, split,
+// each with at least a name, a password and an id.
+func records(root, file string) ([][]string, error) {
+	path, err := resolveInRoot(root, file, false)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out [][]string
+	for line := range strings.Lines(string(raw)) {
+		if f := strings.Split(strings.TrimRight(line, "\r\n"), ":"); len(f) > 2 {
+			out = append(out, f)
+		}
+	}
+	return out, nil
 }

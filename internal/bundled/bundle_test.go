@@ -146,3 +146,17 @@ func TestHostsFileNamesTheLink(t *testing.T) {
 		t.Fatalf("hosts %q", got)
 	}
 }
+
+func TestTheUsersGroupsComeFromTheImage(t *testing.T) {
+	img := image(t, "root:x:0:0::/root:/bin/sh\nkali:x:1000:1000::/home/kali:/bin/sh\n",
+		"root:x:0:\nsudo:x:27:kali\nnetdev:x:30:root,kali\nkali:x:1000:\n")
+	for user, want := range map[string][]uint32{
+		"kali": {1000, 27, 30}, "1000": {1000, 27, 30}, "kali:sudo": {27}, "": {0, 30}, "4242": {0},
+	} {
+		img.User = user
+		got, err := imageUser(img)
+		if err != nil || !slices.Equal(got.AdditionalGids, want) {
+			t.Errorf("user %q has groups %v (%v), want %v", user, got.AdditionalGids, err, want)
+		}
+	}
+}

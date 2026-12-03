@@ -5,7 +5,9 @@ Wants=network-online.target
 After=network-online.target docker.service podman.socket
 
 [Service]
-ExecStart=/usr/bin/hkr-connector run
+# HKR_CONNECTOR_FLAGS, say "--interface eth0".
+EnvironmentFile=-/etc/default/hkr-connector
+ExecStart=/usr/bin/hkr-connector run $HKR_CONNECTOR_FLAGS
 Restart=on-failure
 RestartSec=5
 # 3: revoked in HKr. 4: another connector took over the network.

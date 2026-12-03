@@ -1,0 +1,12 @@
+internal/runtime/seccomp_default.json is Docker's default seccomp profile,
+from moby/moby v27.5.1 (profiles/seccomp/default.json), Copyright Docker,
+Inc., licensed under the Apache License 2.0. The connector edits it at run
+time (see runtime.Seccomp).
+
+Release builds carry crun (https://github.com/containers/crun), the
+version internal/bundled/crun/crun.lock pins, as an unmodified static
+binary from its GitHub release. crun is licensed under the GNU General
+Public License, version 2 or later; its source for that version is at
+https://github.com/containers/crun/releases (the tag named in the lock).
+The connector runs it as a separate program. This is to be confirmed by
+the licence review (part 2, item 6).

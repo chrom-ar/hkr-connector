@@ -48,6 +48,37 @@ sudo dnf install hkr-connector
 The packages install `hkr-connector` and a systemd unit, `hkr-connector`,
 which they do not start: enroll first (see *Use*).
 
+### Raspberry Pi
+
+Use a 64-bit Raspberry Pi OS and the Debian steps above. Connect it by
+Ethernet: the toolbox has a hardware address of its own, which most Wi-Fi
+access points refuse. If Wi-Fi is on too, test the wired network only, by
+putting this in `/etc/default/hkr-connector`:
+
+```sh
+HKR_CONNECTOR_FLAGS="--interface eth0"
+```
+
+### macOS
+
+The connector needs a Linux kernel, so on a Mac it runs in a small
+[Lima](https://lima-vm.io) VM with its own address on your network. Connect
+the Mac by Ethernet, for the same reason as above.
+
+1. Install Lima (`brew install lima`), then `socket_vmnet` and its sudoers
+   file, as [Lima's guide](https://lima-vm.io/docs/config/network/managed/macos/)
+   says.
+2. In `~/.lima/_config/networks.yaml`, set the `bridged` network's
+   `interface` to your Ethernet port (`networksetup -listallhardwareports`
+   names it).
+3. Create the VM, which installs the connector, and open a shell in it for
+   the steps under *Use*:
+
+   ```sh
+   limactl start --name hkr https://raw.githubusercontent.com/chrom-ar/hkr-connector/master/packaging/lima.yaml
+   limactl shell hkr
+   ```
+
 ### Any other Linux
 
 Download `hkr-connector_linux_amd64.tar.gz` (or `_arm64`) and
@@ -142,6 +173,3 @@ docker run --rm --privileged -v "$PWD":/src -w /src golang:1.27 make netns-deps 
 make deps    # dependencies with newer versions; make update takes them
 make release # tags the next version from CHANGELOG.md's Unreleased section; CI publishes
 ```
-
-The wire protocol is in [docs/protocol.md](docs/protocol.md). The
-end-to-end acceptance runbook is in [docs/acceptance.md](docs/acceptance.md).

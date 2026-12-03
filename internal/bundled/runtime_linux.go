@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -42,6 +43,9 @@ type Runtime struct {
 	InitBinary string
 
 	execs atomic.Int64
+	// claims keeps prune from an image a toolbox has picked but not yet
+	// recorded as its own.
+	claims sync.Mutex
 }
 
 // New prepares the bundled runtime under dir, or says what the machine
@@ -95,8 +99,11 @@ func (r *Runtime) crunRun(ctx context.Context, args ...string) error {
 
 // Load unpacks an image from a `docker save` tarball.
 func (r *Runtime) Load(_ context.Context, tarball io.Reader) error {
-	_, err := r.images.Load(tarball)
-	return err
+	if _, err := r.images.Load(tarball); err != nil {
+		return err
+	}
+	r.prune()
+	return nil
 }
 
 type meta struct {
@@ -112,14 +119,11 @@ func (r *Runtime) Provision(ctx context.Context, s runtime.Spec) (runtime.Starte
 	if err != nil {
 		return runtime.Started{}, err
 	}
-	img, err := r.images.Get(s.Image)
+	img, err := r.claim(id, s)
 	if err != nil {
 		return runtime.Started{}, err
 	}
 	dir := r.bundle(id)
-	if _, err := os.Stat(dir); err == nil {
-		return runtime.Started{}, fmt.Errorf("container %s already exists", id)
-	}
 	started := false
 	defer func() {
 		if !started {
@@ -134,9 +138,7 @@ func (r *Runtime) Provision(ctx context.Context, s runtime.Spec) (runtime.Starte
 	if err != nil {
 		return runtime.Started{}, err
 	}
-	if err := writeBundle(dir, config, paths, meta{
-		Labels: map[string]string{"hkr.run_id": s.RunID, "hkr.connector": s.ConnectorID}, Created: time.Now(), Image: img.ID,
-	}); err != nil {
+	if err := writeBundle(dir, config, paths); err != nil {
 		return runtime.Started{}, err
 	}
 	if err := r.start(ctx, dir, id); err != nil {
@@ -145,6 +147,30 @@ func (r *Runtime) Provision(ctx context.Context, s runtime.Spec) (runtime.Starte
 	started = true
 	r.prune()
 	return runtime.Started{ID: id}, nil
+}
+
+// claim makes the toolbox's bundle, recording the image it runs.
+func (r *Runtime) claim(id string, s runtime.Spec) (Image, error) {
+	r.claims.Lock()
+	defer r.claims.Unlock()
+	img, err := r.images.Get(s.Image)
+	if err != nil {
+		return Image{}, err
+	}
+	if err := os.Mkdir(r.bundle(id), 0o700); err != nil {
+		if os.IsExist(err) {
+			return Image{}, fmt.Errorf("container %s already exists", id)
+		}
+		return Image{}, err
+	}
+	raw, _ := json.MarshalIndent(meta{
+		Labels: map[string]string{"hkr.run_id": s.RunID, "hkr.connector": s.ConnectorID}, Created: time.Now(), Image: img.ID,
+	}, "", "  ")
+	if err := os.WriteFile(filepath.Join(r.bundle(id), "meta.json"), raw, 0o644); err != nil {
+		_ = os.RemoveAll(r.bundle(id))
+		return Image{}, err
+	}
+	return img, nil
 }
 
 func (r *Runtime) mountRootfs(dir, lower string) error {
@@ -160,15 +186,14 @@ func (r *Runtime) mountRootfs(dir, lower string) error {
 	return nil
 }
 
-func writeBundle(dir string, config *specs.Spec, paths BundlePaths, m meta) error {
+func writeBundle(dir string, config *specs.Spec, paths BundlePaths) error {
 	resolv, err := hostResolv()
 	if err != nil {
 		return err
 	}
-	files := map[string][]byte{paths.Hosts: []byte(HostsFile(config.Hostname)), paths.Resolv: resolv}
-	for name, v := range map[string]any{"config.json": config, "meta.json": m} {
-		raw, _ := json.MarshalIndent(v, "", "  ")
-		files[filepath.Join(dir, name)] = raw
+	raw, _ := json.MarshalIndent(config, "", "  ")
+	files := map[string][]byte{
+		paths.Hosts: []byte(HostsFile(config.Hostname)), paths.Resolv: resolv, filepath.Join(dir, "config.json"): raw,
 	}
 	for path, raw := range files {
 		if err := os.WriteFile(path, raw, 0o644); err != nil {
@@ -214,6 +239,8 @@ func (r *Runtime) start(ctx context.Context, dir, id string) error {
 
 // prune drops unpacked images no toolbox uses.
 func (r *Runtime) prune() {
+	r.claims.Lock()
+	defer r.claims.Unlock()
 	keep := map[string]bool{}
 	for _, m := range r.metas() {
 		keep[m.Image] = true
@@ -279,6 +306,9 @@ func (r *Runtime) PID(ctx context.Context, id string) (int, error) {
 // On timeout the command is killed, answering 137 as Docker would.
 func (r *Runtime) Exec(ctx context.Context, id string, s runtime.ExecSpec) (runtime.ExecResult, error) {
 	started := time.Now()
+	if _, err := r.PID(ctx, id); err != nil {
+		return runtime.ExecResult{}, err
+	}
 	n := r.execs.Add(1)
 	processFile := filepath.Join(r.bundle(id), "exec-"+strconv.FormatInt(n, 10)+".json")
 	pidFile := strings.TrimSuffix(processFile, ".json") + ".pid"
@@ -352,15 +382,17 @@ func collect(ctx context.Context, output chan []byte, pipe *os.File) []byte {
 	}
 }
 
-// killExec kills the command crun exec started; killing crun alone would
-// leave it running in the toolbox.
+// killExec kills the command crun exec started and the children still in
+// its process group; killing crun alone would leave them running.
 func killExec(pidFile string) {
 	raw, err := os.ReadFile(pidFile)
 	if err != nil {
 		return
 	}
 	if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 1 {
-		_ = unix.Kill(pid, unix.SIGKILL)
+		if unix.Kill(-pid, unix.SIGKILL) != nil {
+			_ = unix.Kill(pid, unix.SIGKILL)
+		}
 	}
 }
 

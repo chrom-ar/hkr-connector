@@ -4,16 +4,26 @@ package bundled
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 // forwarded are the signals init passes on to the toolbox.
 var forwarded = []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP}
+
+// maxLog is how much of the toolbox's output init passes on: its start,
+// where a toolbox that will not run says why.
+const maxLog = 4 << 20
+
+// outputDrain is how long init waits for the output to end once the toolbox
+// has: something it left behind may hold it open.
+const outputDrain = time.Second
 
 // RunInit is the toolbox's PID 1: it starts args (after "--"), forwards
 // SIGTERM, SIGINT and SIGHUP to it, reaps every child that ends up its
@@ -34,16 +44,31 @@ func RunInit(args []string) error {
 	if err != nil {
 		return err
 	}
-	toolbox, err := os.StartProcess(path, args, &os.ProcAttr{Env: os.Environ(), Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}})
+	out, in, err := os.Pipe()
 	if err != nil {
 		return err
 	}
+	toolbox, err := os.StartProcess(path, args, &os.ProcAttr{Env: os.Environ(), Files: []*os.File{os.Stdin, in, in}})
+	_ = in.Close()
+	if err != nil {
+		return err
+	}
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		_, _ = io.CopyN(os.Stdout, out, maxLog)
+		_, _ = io.Copy(io.Discard, out)
+	}()
 	for sig := range sigs {
 		if sig != syscall.SIGCHLD {
 			_ = toolbox.Signal(sig)
 			continue
 		}
 		if status, done := reap(toolbox.Pid); done {
+			select {
+			case <-drained:
+			case <-time.After(outputDrain):
+			}
 			os.Exit(status)
 		}
 	}

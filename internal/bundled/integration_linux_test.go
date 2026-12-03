@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -65,8 +66,63 @@ func TestHelperHoldOutput(t *testing.T) {
 	}
 	child := exec.CommandContext(context.Background(), "/bin/helper", "-test.run=^TestHelperSleep$")
 	child.Stdout = os.Stdout
+	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	_ = child.Start()
 	time.Sleep(time.Hour)
+}
+
+// TestHelperSpawn runs a child, as a script does, and waits for it.
+func TestHelperSpawn(t *testing.T) {
+	if os.Getenv("HKR_IN_TOOLBOX") == "" {
+		t.Skip("helper")
+	}
+	_ = exec.CommandContext(context.Background(), "/bin/helper", "-test.run=^TestHelperSleep$").Run()
+}
+
+func TestATimedOutExecTakesItsChildrenWithIt(t *testing.T) {
+	rt := newRuntime(t, runtimeDir(t))
+	id := provision(t, rt, "r7")
+	res, err := rt.Exec(context.Background(), id, runtime.ExecSpec{Cmd: []string{"/bin/helper", "-test.run=^TestHelperSpawn$"}, Timeout: time.Second})
+	if err != nil || res.ExitCode != 137 {
+		t.Fatalf("exec answered %d (%v)", res.ExitCode, err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := sleepers(t); n != 1 {
+		t.Fatalf("%d idle helpers run, want only the entrypoint", n)
+	}
+}
+
+func TestExecInAStoppedToolboxIsAnError(t *testing.T) {
+	rt := newRuntime(t, runtimeDir(t))
+	id := provision(t, rt, "r8")
+	if err := rt.Stop(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := rt.Exec(context.Background(), id, runtime.ExecSpec{Cmd: []string{"/bin/helper"}}); err == nil {
+		t.Fatalf("answered exit %d, as if the command had run", res.ExitCode)
+	}
+}
+
+func TestLoadPrunesUnusedImages(t *testing.T) {
+	rt := newRuntime(t, runtimeDir(t))
+	toolboxImage(t, rt, "old:1")
+	toolboxImage(t, rt, "new:1")
+	if n := len(imageDirs(t, rt)); n != 1 {
+		t.Fatalf("%d images kept, want only the one just loaded", n)
+	}
+}
+
+func TestAClaimedImageSurvivesAnotherLoad(t *testing.T) {
+	rt := newRuntime(t, runtimeDir(t))
+	toolboxImage(t, rt, "old:1")
+	img, err := rt.claim("hkr-r9", runtime.Spec{Image: "old:1", RunID: "r9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolboxImage(t, rt, "new:1")
+	if _, err := os.Stat(img.Rootfs); err != nil {
+		t.Fatal("a load pruned the image of a toolbox being provisioned")
+	}
 }
 
 func TestATimedOutExecReturnsEvenIfItsOutputIsHeld(t *testing.T) {

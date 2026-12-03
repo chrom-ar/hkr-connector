@@ -29,6 +29,10 @@ func TestHelperChild(t *testing.T) {
 	if os.Getenv("HKR_TEST_CHILD") == "" {
 		t.Skip("helper")
 	}
+	if os.Getenv("HKR_TEST_LOUD") != "" {
+		_, _ = os.Stdout.Write(make([]byte, 3*maxLog))
+		os.Exit(7)
+	}
 	spawner := exec.CommandContext(context.Background(), "/bin/sh", "-c", "sleep 0.3 &")
 	_ = spawner.Run()
 	time.Sleep(time.Minute)
@@ -76,5 +80,15 @@ func TestInitReapsAndForwardsSignals(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		_ = init.Process.Kill()
 		t.Fatal("SIGTERM to init did not end the toolbox")
+	}
+}
+
+func TestInitCapsTheToolboxsOutput(t *testing.T) {
+	self, _ := os.Executable()
+	init := exec.CommandContext(context.Background(), self, "-test.run=^TestHelperInit$")
+	init.Env = append(os.Environ(), "HKR_TEST_INIT=1", "HKR_TEST_CHILD=1", "HKR_TEST_LOUD=1")
+	out, _ := init.Output()
+	if len(out) != maxLog || init.ProcessState.ExitCode() != 7 {
+		t.Fatalf("init passed on %d bytes and exited %d, want %d and 7", len(out), init.ProcessState.ExitCode(), maxLog)
 	}
 }

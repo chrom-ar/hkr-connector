@@ -49,13 +49,16 @@ func run(ctx context.Context, opts runOptions, state identity.State, key ed25519
 	if err != nil {
 		return err
 	}
-	sc := scope.New(state.Engagement.LanExclusions, discover)
+	sc := scope.New(state.Engagement.LanExclusions, discoverOn(opts.interfaces))
 	if len(sc.Next().Segments) == 0 {
+		if len(opts.interfaces) > 0 {
+			return fmt.Errorf("no private network to test on %s", strings.Join(opts.interfaces, ", "))
+		}
 		return errors.New("this machine is on no private network to test")
 	}
 	client := &tunnel.Client{State: state, Key: key, Version: Version, HTTPClient: httpClient()}
-	fence := &plumber{scope: sc}
-	ex := newExclusions(sc, fence.gateway(ctx), client)
+	fence := &plumber{scope: sc, ifaces: opts.interfaces}
+	ex := newExclusions(sc, opts.interfaces, fence.gateway(ctx), client)
 	fence.dropped = ex.Dropped
 	ex.refresh(ctx, true)
 	report := ex.report()
@@ -124,19 +127,23 @@ func hostFrame(runtimeName string) frame.Header {
 	return frame.Header{"t": "host", "arch": goruntime.GOARCH, "runtime": runtimeName, "kernel": unix.ByteSliceToString(u.Release[:])}
 }
 
-// discover is the boundary on the host's interfaces as they are now.
-func discover(exclusions []netip.Prefix) boundary.Boundary {
-	ifaces, err := boundary.Host()
-	if err != nil {
-		slog.Error("could not read the host's interfaces", "error", err)
-		return boundary.Boundary{}
+// discoverOn finds the boundary on the named interfaces, or on all of them,
+// as they are when it is asked.
+func discoverOn(names []string) scope.Discover {
+	return func(exclusions []netip.Prefix) boundary.Boundary {
+		ifaces, err := boundary.Host(names)
+		if err != nil {
+			slog.Error("could not read the host's interfaces", "error", err)
+			return boundary.Boundary{}
+		}
+		return boundary.Discover(ifaces, exclusions)
 	}
-	return boundary.Discover(ifaces, exclusions)
 }
 
 // plumber fences the toolbox on the first IPv4 segment the host is on.
 type plumber struct {
 	scope   *scope.Scope
+	ifaces  []string // as runOptions has them
 	dropped func() []net.HardwareAddr
 	once    sync.Once
 }
@@ -172,7 +179,7 @@ func (p *plumber) Plumb(ctx context.Context, pid int) (netip.Prefix, error) {
 func (p *plumber) Unplumb(ctx context.Context) { _ = netplumb.Teardown(ctx) }
 
 func (p *plumber) uplink() (string, netip.Addr, netip.Prefix, error) {
-	ifaces, err := boundary.Host()
+	ifaces, err := boundary.Host(p.ifaces)
 	if err != nil {
 		return "", netip.Addr{}, netip.Prefix{}, err
 	}

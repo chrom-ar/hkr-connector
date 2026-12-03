@@ -1,0 +1,30 @@
+# The connector on a Mac: a Linux VM with its own address on the LAN.
+# The steps are in README.md, under "macOS".
+minimumLimaVersion: 2.0.0
+base: template:_images/ubuntu
+
+vmType: vz
+cpus: 4
+memory: 8GiB
+disk: 60GiB
+mounts: []
+containerd:
+  system: false
+  user: false
+
+networks:
+- lima: bridged
+  interface: lan0
+
+provision:
+- mode: system
+  script: |
+    #!/bin/sh
+    set -eu
+    # Lima's own network leads back to the Mac: only the LAN is tested.
+    echo 'HKR_CONNECTOR_FLAGS="--interface lan0"' >/etc/default/hkr-connector
+    command -v hkr-connector >/dev/null && exit 0
+    curl -fsSL https://packages.chrom.ar/chroma.gpg >/usr/share/keyrings/chroma.gpg
+    echo "deb [signed-by=/usr/share/keyrings/chroma.gpg] https://packages.chrom.ar/apt stable main" >/etc/apt/sources.list.d/chroma.list
+    apt-get update -q
+    DEBIAN_FRONTEND=noninteractive apt-get install -yq hkr-connector

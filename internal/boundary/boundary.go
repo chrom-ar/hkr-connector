@@ -162,8 +162,16 @@ func strings(ps []netip.Prefix) []string {
 	return out
 }
 
-// Host reads the host's interfaces.
-func Host() ([]Iface, error) {
+// Only keeps the interfaces named, or all of them when names is empty.
+func Only(ifaces []Iface, names []string) []Iface {
+	if len(names) == 0 {
+		return ifaces
+	}
+	return slices.DeleteFunc(slices.Clone(ifaces), func(i Iface) bool { return !slices.Contains(names, i.Name) })
+}
+
+// Host reads the host's interfaces, only those named when names has any.
+func Host(names []string) ([]Iface, error) {
 	list, err := net.Interfaces()
 	if err != nil {
 		return nil, err
@@ -181,5 +189,5 @@ func Host() ([]Iface, error) {
 		}
 		out = append(out, iface)
 	}
-	return out, nil
+	return Only(out, names), nil
 }

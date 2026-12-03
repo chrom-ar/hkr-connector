@@ -4,3 +4,5 @@
 /bin/
 /internal/bundled/crun/*/crun
 /bundled.test
+/docs/*
+!/docs/security.md

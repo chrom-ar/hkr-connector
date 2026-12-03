@@ -115,6 +115,11 @@ func runCmd(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	dir := fs.String("state-dir", defaultStateDir, "where the identity is kept")
 	cacheGB := fs.Int64("image-cache-gb", imagecache.DefaultLimit>>30, "how much of the toolbox image to keep, in GiB")
+	var interfaces []string
+	fs.Func("interface", "test only the networks on this interface (repeatable; default: every private network)", func(name string) error {
+		interfaces = append(interfaces, name)
+		return nil
+	})
 	_ = fs.Parse(args)
 	if err := requireRoot(); err != nil {
 		return err
@@ -128,13 +133,14 @@ func runCmd(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return run(ctx, runOptions{stateDir: *dir, imageCache: *cacheGB << 30}, state, key)
+	return run(ctx, runOptions{stateDir: *dir, imageCache: *cacheGB << 30, interfaces: interfaces}, state, key)
 }
 
 // runOptions are the run command's flags.
 type runOptions struct {
 	stateDir   string
 	imageCache int64
+	interfaces []string // the only ones to test; empty for all
 }
 
 // httpClient honours HTTPS_PROXY, for corporate egress.

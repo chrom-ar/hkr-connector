@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -78,8 +79,20 @@ func (s *Images) Load(tarball io.Reader) ([]string, error) {
 		if err := s.unpack(tr, e.Layers, diffIDs, img); err != nil {
 			return nil, err
 		}
+	} else if err := s.touch(img.ID); err != nil {
+		return nil, err
 	}
 	return e.RepoTags, s.tag(e.RepoTags, img.ID)
+}
+
+// touch makes an image the newest, which Prune always keeps.
+func (s *Images) touch(id string) error {
+	now := time.Now()
+	return os.Chtimes(s.metaFile(id), now, now)
+}
+
+func (s *Images) metaFile(id string) string {
+	return filepath.Join(s.Dir, strings.TrimPrefix(id, "sha256:"), "image.json")
 }
 
 func parseConfig(raw []byte) (Image, []string, error) {
@@ -206,7 +219,11 @@ func unpackTar(root string, r io.Reader) error {
 			}
 			continue
 		case strings.HasPrefix(base, whiteout):
-			if err := os.RemoveAll(filepath.Join(parent, strings.TrimPrefix(base, whiteout))); err != nil {
+			gone := strings.TrimPrefix(base, whiteout)
+			if gone == "" || gone == "." || gone == ".." {
+				return fmt.Errorf("%s: a whiteout of no file", h.Name)
+			}
+			if err := os.RemoveAll(filepath.Join(parent, gone)); err != nil {
 				return err
 			}
 			continue
@@ -353,7 +370,7 @@ func (s *Images) Get(ref string) (Image, error) {
 
 func (s *Images) image(id string) (Image, error) {
 	var img Image
-	raw, err := os.ReadFile(filepath.Join(s.Dir, strings.TrimPrefix(id, "sha256:"), "image.json"))
+	raw, err := os.ReadFile(s.metaFile(id))
 	if err != nil {
 		return Image{}, err
 	}

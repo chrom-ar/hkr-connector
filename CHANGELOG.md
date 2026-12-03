@@ -16,3 +16,5 @@
 - Docker or Podman are no longer required: without them, the connector
   runs the toolbox with a runtime of its own, as isolated as with Docker.
 - Signed, reproducible releases, also as .deb and .rpm packages.
+- `run --interface` tests only the networks on the interfaces you name.
+- Runs on Macs, in a Lima VM.
