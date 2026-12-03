@@ -5,7 +5,7 @@ TOOL      := go tool -modfile=tools/go.mod
 HOSTTOOL   = $$($(TOOL) -n $(1))
 PLATFORMS := linux/amd64 linux/arm64 darwin/arm64
 
-.PHONY: crun check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns build reproduce release release-check release-snapshot third-party fuzz
+.PHONY: crun check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns build reproduce release release-check release-snapshot third-party fuzz engine.test
 
 check: crun fmt tidy vet staticcheck lint test vulncheck cross
 
@@ -39,7 +39,7 @@ tidy:
 
 vet:
 	go vet ./...
-	GOOS=linux go vet -tags netns ./...
+	GOOS=linux go vet -tags netns,dockerload ./...
 
 staticcheck:
 	$(TOOL) staticcheck ./...
@@ -79,6 +79,10 @@ netns-deps:
 netns: crun
 	go test -tags netns -count=1 -v ./internal/netplumb/
 	CGO_ENABLED=0 go test -tags netns -count=1 -v ./internal/bundled/
+
+# A toolbox's whole life on a real Docker or Podman: see engine_linux_test.go.
+engine.test:
+	CGO_ENABLED=0 GOOS=linux go test -c -tags dockerload -o engine.test ./internal/runtime
 
 build: crun
 	CGO_ENABLED=0 go build -trimpath -o bin/hkr-connector ./cmd/hkr-connector

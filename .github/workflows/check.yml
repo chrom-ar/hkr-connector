@@ -40,3 +40,9 @@ jobs:
       # without cgo, so the test binary runs inside the bare test image.
       - run: CGO_ENABLED=0 go test -c -tags netns -o bundled.test ./internal/bundled/
       - run: sudo ./bundled.test -test.count=1 -test.v
+      # A toolbox's whole life on Docker, then on Podman.
+      - run: make engine.test
+      - run: sudo ./engine.test -test.run '^TestARealEngine' -test.v
+      - run: |
+          sudo systemctl start podman.socket
+          sudo HKR_TEST_SOCKET=/run/podman/podman.sock ./engine.test -test.run '^TestARealEngine' -test.v

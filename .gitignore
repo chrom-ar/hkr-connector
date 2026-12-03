@@ -5,5 +5,6 @@
 /third_party/
 /internal/bundled/crun/*/crun
 /bundled.test
+/engine.test
 /docs/*
 !/docs/security.md
