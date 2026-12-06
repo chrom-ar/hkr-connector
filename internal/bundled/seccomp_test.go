@@ -100,15 +100,15 @@ func TestTheBoundaryHolesStayClosed(t *testing.T) {
 			t.Fatalf("an unconditional allow survived: %+v", c)
 		}
 	}
-	wantSocket := []specs.LinuxSeccompArg{{Index: 0, Value: 40, Op: specs.OpLessThan}, {Index: 0, Value: 44, Op: specs.OpGreaterThan}}
-	var gotSocket []specs.LinuxSeccompArg
-	for _, c := range socket {
-		gotSocket = append(gotSocket, c.Args...)
+	if len(socket) == 0 || len(setsockopt) == 0 {
+		t.Fatalf("socket %d and setsockopt %d rules", len(socket), len(setsockopt))
 	}
-	if !reflect.DeepEqual(gotSocket, wantSocket) {
-		t.Fatalf("socket rules %+v", gotSocket)
+	for _, c := range append(socket, setsockopt...) {
+		if a := c.Args[0]; a.Op != specs.OpMaskedEqual || a.Value == 0 || a.Value > 0xffffffff {
+			t.Fatalf("rule %+v", c)
+		}
 	}
-	if len(setsockopt) != 2 || setsockopt[0].Args[0].Op != specs.OpNotEqual || setsockopt[1].Args[0].Op != specs.OpNotEqual {
-		t.Fatalf("setsockopt rules %+v", setsockopt)
+	if !reflect.DeepEqual(got.Architectures, []specs.Arch{specs.ArchX86_64}) {
+		t.Fatalf("architectures %v", got.Architectures)
 	}
 }

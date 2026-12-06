@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"time"
 )
@@ -459,47 +460,67 @@ func (e *Engine) json(ctx context.Context, method, p string, in, out any) error 
 
 func jsonHeader() http.Header { return http.Header{"Content-Type": {"application/json"}} }
 
-// Seccomp is moby's default profile (v27.5.1, Apache-2.0) with two holes in
-// the boundary closed: setsockopt is allowed only when it is not
-// SOL_PACKET/PACKET_QDISC_BYPASS, and socket() refuses AF_XDP. Both send
-// frames past the egress hook netplumb filters on.
+// Seccomp is moby's default profile (v27.5.1, Apache-2.0) with the holes in
+// the boundary closed. AF_XDP sockets and PACKET_QDISC_BYPASS send frames
+// past the egress hook netplumb filters on, and AF_ALG reaches the kernel's
+// crypto. Arguments are compared on their low 32 bits, as the kernel reads
+// an int, and only native calls are allowed: a 32-bit socketcall hides its
+// arguments from seccomp.
 func Seccomp() []byte {
 	var profile map[string]any
 	if err := json.Unmarshal(seccompDefault, &profile); err != nil {
 		panic(err)
 	}
+	for _, m := range profile["archMap"].([]any) {
+		m.(map[string]any)["subArchitectures"] = []string{}
+	}
 	syscalls, _ := profile["syscalls"].([]any)
 	for _, s := range syscalls {
 		rule := s.(map[string]any)
 		names, _ := rule["names"].([]any)
-		kept := names[:0]
-		for _, n := range names {
-			if n != "setsockopt" && n != "socket" {
-				kept = append(kept, n)
-			}
-		}
-		rule["names"] = kept
-	}
-	// socket(): every family below AF_VSOCK (40), as moby allows, and none of
-	// 40-44, which takes AF_XDP (44): its sockets transmit straight to the
-	// device, past the egress hook. Families above 44 stay allowed.
-	const afVsock, afXDP = 40, 44
-	syscalls = append(syscalls,
-		map[string]any{"names": []string{"socket"}, "action": "SCMP_ACT_ALLOW",
-			"args": []any{map[string]any{"index": 0, "value": afVsock, "op": "SCMP_CMP_LT"}}},
-		map[string]any{"names": []string{"socket"}, "action": "SCMP_ACT_ALLOW",
-			"args": []any{map[string]any{"index": 0, "value": afXDP, "op": "SCMP_CMP_GT"}}},
-	)
-	const solPacket, qdiscBypass = 263, 20
-	for _, arg := range []map[string]any{
-		{"index": 1, "value": solPacket, "op": "SCMP_CMP_NE"},
-		{"index": 2, "value": qdiscBypass, "op": "SCMP_CMP_NE"},
-	} {
-		syscalls = append(syscalls, map[string]any{
-			"names": []string{"setsockopt"}, "action": "SCMP_ACT_ALLOW", "args": []any{arg},
+		rule["names"] = slices.DeleteFunc(names, func(n any) bool {
+			return n == "setsockopt" || n == "socket" || n == "socketcall"
 		})
+	}
+	for _, family := range socketFamilies() {
+		syscalls = append(syscalls, allow("socket", int32Is(0, family)))
+	}
+	// setsockopt(SOL_PACKET, PACKET_QDISC_BYPASS) alone is refused: any
+	// level or option that differs from it in some bit is allowed.
+	const solPacket, qdiscBypass = 263, 20
+	for bit := range 32 {
+		syscalls = append(syscalls,
+			allow("setsockopt", int32BitDiffers(1, solPacket, bit)),
+			allow("setsockopt", int32BitDiffers(2, qdiscBypass, bit)))
 	}
 	profile["syscalls"] = syscalls
 	out, _ := json.Marshal(profile)
 	return out
+}
+
+// socketFamilies are those below AF_MAX (46) but AF_ALG (38) and AF_VSOCK
+// (40) to AF_XDP (44).
+func socketFamilies() []uint32 {
+	var out []uint32
+	for f := uint32(0); f < 46; f++ {
+		if f != 38 && (f < 40 || f > 44) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func allow(name string, arg map[string]any) map[string]any {
+	return map[string]any{"names": []string{name}, "action": "SCMP_ACT_ALLOW", "args": []any{arg}}
+}
+
+// int32Is holds when argument index, read as a 32-bit int, is v.
+func int32Is(index int, v uint32) map[string]any {
+	return map[string]any{"index": index, "op": "SCMP_CMP_MASKED_EQ", "value": uint64(0xffffffff), "valueTwo": v}
+}
+
+// int32BitDiffers holds when bit of argument index is not bit of v.
+func int32BitDiffers(index int, v uint32, bit int) map[string]any {
+	mask := uint32(1) << bit
+	return map[string]any{"index": index, "op": "SCMP_CMP_MASKED_EQ", "value": mask, "valueTwo": ^v & mask}
 }

@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -47,9 +48,12 @@ func TestHelperLook(t *testing.T) {
 	_, xdp := unix.Socket(unix.AF_XDP, unix.SOCK_RAW, 0)
 	packet, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, 0)
 	fmt.Println("af_xdp:", xdp)
+	fmt.Println("af_xdp, high bits:", rawSocket(1<<32|unix.AF_XDP))
+	fmt.Println("af_alg:", rawSocket(unix.AF_ALG))
 	fmt.Println("packet socket:", err)
 	fmt.Println("auxdata:", unix.SetsockoptInt(packet, unix.SOL_PACKET, unix.PACKET_AUXDATA, 1))
 	fmt.Println("qdisc bypass:", unix.SetsockoptInt(packet, unix.SOL_PACKET, unix.PACKET_QDISC_BYPASS, 1))
+	fmt.Println("qdisc bypass, high bits:", rawSetsockopt(packet, 1<<32|unix.SOL_PACKET, unix.PACKET_QDISC_BYPASS))
 	status, _ := os.ReadFile("/proc/self/status")
 	for _, line := range strings.Split(string(status), "\n") {
 		if strings.HasPrefix(line, "CapBnd:") || strings.HasPrefix(line, "NoNewPrivs:") {
@@ -75,6 +79,24 @@ func TestHelperLook(t *testing.T) {
 		fmt.Println("through a symlink:", string(raw))
 	}
 	os.Exit(7)
+}
+
+// rawSocket calls socket() with a full 64-bit family register.
+func rawSocket(family uint64) error {
+	fd, _, errno := unix.Syscall(unix.SYS_SOCKET, uintptr(family), unix.SOCK_RAW, 0)
+	if errno != 0 {
+		return errno
+	}
+	return unix.Close(int(fd))
+}
+
+func rawSetsockopt(fd int, level uint64, option int) error {
+	one := int32(1)
+	_, _, errno := unix.Syscall6(unix.SYS_SETSOCKOPT, uintptr(fd), uintptr(level), uintptr(option), uintptr(unsafe.Pointer(&one)), 4, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 func tarOf(t *testing.T, headers []*tar.Header, bodies map[string][]byte) []byte {
@@ -181,9 +203,12 @@ func TestARealEngineRunsAToolbox(t *testing.T) {
 		t.Fatalf("exec %d %v: %s", res.ExitCode, err, res.Output)
 	}
 	want := `af_xdp: operation not permitted
+af_xdp, high bits: operation not permitted
+af_alg: operation not permitted
 packet socket: <nil>
 auxdata: <nil>
 qdisc bypass: operation not permitted
+qdisc bypass, high bits: operation not permitted
 CapBnd: 00000000000020eb
 NoNewPrivs: 1
 hkr.link: true

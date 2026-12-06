@@ -181,53 +181,6 @@ func TestLoadReportsAnEngineError(t *testing.T) {
 	}
 }
 
-func TestSeccompBlocksQdiscBypass(t *testing.T) {
-	var profile struct {
-		DefaultAction string `json:"defaultAction"`
-		Syscalls      []struct {
-			Names  []string `json:"names"`
-			Action string   `json:"action"`
-			Args   []struct {
-				Index uint   `json:"index"`
-				Value uint64 `json:"value"`
-				Op    string `json:"op"`
-			} `json:"args"`
-		} `json:"syscalls"`
-	}
-	if err := json.Unmarshal(Seccomp(), &profile); err != nil {
-		t.Fatal(err)
-	}
-	if profile.DefaultAction != "SCMP_ACT_ERRNO" {
-		t.Fatalf("default %s", profile.DefaultAction)
-	}
-
-	unconditional, conditional := 0, 0
-	for _, s := range profile.Syscalls {
-		for _, n := range s.Names {
-			if n != "setsockopt" {
-				continue
-			}
-			if s.Action != "SCMP_ACT_ALLOW" {
-				continue
-			}
-			if len(s.Args) == 0 {
-				unconditional++
-			} else {
-				conditional++
-				a := s.Args[0]
-				ok := (a.Index == 1 && a.Value == 263 && a.Op == "SCMP_CMP_NE") ||
-					(a.Index == 2 && a.Value == 20 && a.Op == "SCMP_CMP_NE")
-				if !ok || len(s.Args) != 1 {
-					t.Fatalf("setsockopt allowed on %+v", s.Args)
-				}
-			}
-		}
-	}
-	if unconditional != 0 || conditional != 2 {
-		t.Fatalf("setsockopt: %d unconditional, %d conditional allows", unconditional, conditional)
-	}
-}
-
 func TestExecReturnsOutputAndExitCode(t *testing.T) {
 	e, f := engine(t)
 	f.output = []byte("uid=0(root)\n")
@@ -291,71 +244,6 @@ func TestAliveIsGoneOn404(t *testing.T) {
 func containsAny(list []any, want string) bool {
 	for _, v := range list {
 		if v == want {
-			return true
-		}
-	}
-	return false
-}
-
-// AF_XDP (44) transmits straight to the device, past the egress hook, as
-// PACKET_QDISC_BYPASS does; socket() refuses it, and AF_VSOCK (40) as moby does.
-func TestSeccompRefusesAFXDP(t *testing.T) {
-	var profile struct {
-		Syscalls []struct {
-			Names  []string `json:"names"`
-			Action string   `json:"action"`
-			Args   []struct {
-				Index uint   `json:"index"`
-				Value uint64 `json:"value"`
-				Op    string `json:"op"`
-			} `json:"args"`
-		} `json:"syscalls"`
-	}
-	if err := json.Unmarshal(Seccomp(), &profile); err != nil {
-		t.Fatal(err)
-	}
-	allows := func(family uint64) bool {
-		for _, s := range profile.Syscalls {
-			if s.Action != "SCMP_ACT_ALLOW" || !slicesContains(s.Names, "socket") {
-				continue
-			}
-			ok := true
-			for _, a := range s.Args {
-				if a.Index != 0 {
-					continue
-				}
-				switch a.Op {
-				case "SCMP_CMP_NE":
-					ok = ok && family != a.Value
-				case "SCMP_CMP_LT":
-					ok = ok && family < a.Value
-				case "SCMP_CMP_GT":
-					ok = ok && family > a.Value
-				default:
-					t.Fatalf("unexpected op %s", a.Op)
-				}
-			}
-			if ok {
-				return true
-			}
-		}
-		return false
-	}
-	for _, f := range []uint64{2, 10, 16, 17} { // inet, inet6, netlink, packet
-		if !allows(f) {
-			t.Fatalf("family %d refused", f)
-		}
-	}
-	for _, f := range []uint64{40, 44} {
-		if allows(f) {
-			t.Fatalf("family %d allowed", f)
-		}
-	}
-}
-
-func slicesContains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
 			return true
 		}
 	}
