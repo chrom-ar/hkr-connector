@@ -84,8 +84,10 @@ func (a *Agent) RunID() string {
 
 // Handle implements tunnel.Handler.
 func (a *Agent) Handle(ctx context.Context, r *tunnel.Request) {
-	if r.Op == "alive" {
-		result, err := a.alive(ctx, frame.String(r.Args, "container_id"))
+	if answer, ok := map[string]func(context.Context, string) (map[string]any, error){
+		"alive": a.alive, "cleanup": a.remove,
+	}[r.Op]; ok {
+		result, err := answer(ctx, frame.String(r.Args, "container_id"))
 		if err != nil {
 			r.Fail(wireError(err).Error())
 			return
@@ -120,8 +122,6 @@ func (a *Agent) Handle(ctx context.Context, r *tunnel.Request) {
 		err = a.copyOut(ctx, r, id)
 	case "stop":
 		err = a.Runtime.Stop(ctx, id)
-	case "cleanup":
-		err = a.cleanup(ctx, id)
 	case "find_by_run":
 		result, err = a.find(ctx, frame.String(r.Args, "run_id"))
 	case "list":
@@ -180,7 +180,7 @@ func (a *Agent) alive(ctx context.Context, id string) (map[string]any, error) {
 	full, err := a.target(ctx, "alive", id)
 	switch {
 	case errors.Is(err, errNotOurs):
-		return map[string]any{"state": "gone"}, nil
+		return gone(), nil
 	case err != nil:
 		// The runtime could not say: the toolbox may well run.
 		return nil, err
@@ -191,6 +191,24 @@ func (a *Agent) alive(ctx context.Context, id string) (map[string]any, error) {
 	}
 	return map[string]any{"state": map[bool]string{true: "running", false: "gone"}[state == "running"]}, nil
 }
+
+// remove answers cleanup: a container this connector does not have is
+// already gone, so HKr can stop retrying it.
+func (a *Agent) remove(ctx context.Context, id string) (map[string]any, error) {
+	full, err := a.target(ctx, "cleanup", id)
+	switch {
+	case errors.Is(err, errNotOurs):
+		return gone(), nil
+	case err != nil:
+		return nil, err
+	}
+	if err := a.cleanup(ctx, full); err != nil {
+		return nil, err
+	}
+	return gone(), nil
+}
+
+func gone() map[string]any { return map[string]any{"state": "gone"} }
 
 // onContainer are the operations that act on a container HKr names.
 var onContainer = map[string]bool{

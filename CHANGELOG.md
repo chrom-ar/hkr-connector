@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- A revoked or superseded connector's service reads as stopped, not failed.
+- Purging the .deb, or erasing the .rpm, deletes /var/lib/hkr-connector:
+  the enrollment, its private key and the cached images. Removing the
+  package no longer leaves its service listed as failed.
+- `cleanup` of a container the connector does not have answers that it is
+  gone, as `alive` does, rather than an error.
+
 ## 0.1.0
 
 - First release. The connector lets HKr test a network from the inside over

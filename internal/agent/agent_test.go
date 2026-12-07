@@ -732,3 +732,33 @@ func TestAliveFailsWhenTheRuntimeCannotTell(t *testing.T) {
 		t.Fatalf("answered %v", got)
 	}
 }
+
+// HKr retries a toolbox it could not remove: one this connector does not
+// have is already gone, not a failure.
+func TestCleanupAnswersGoneForAnUnknownContainer(t *testing.T) {
+	a, _, _ := agent(t)
+	got, err := a.remove(context.Background(), "b707")
+	if err != nil || got["state"] != "gone" {
+		t.Fatalf("cleanup %v %v", got, err)
+	}
+}
+
+func TestCleanupFailsWhenTheRuntimeCannotTell(t *testing.T) {
+	a, rt, _ := agent(t)
+	rt.listErr = errors.New("engine not answering")
+	if got, err := a.remove(context.Background(), "c0ffee"); err == nil {
+		t.Fatalf("answered %v", got)
+	}
+}
+
+func TestCleanupAnswersGoneOnceRemoved(t *testing.T) {
+	a, _, _ := agent(t)
+	_ = a.Owned.Add("c0ffee")
+	got, err := a.remove(context.Background(), "c0ffee")
+	if err != nil || got["state"] != "gone" {
+		t.Fatalf("cleanup %v %v", got, err)
+	}
+	if alive, _ := a.alive(context.Background(), "c0ffee"); alive["state"] != "gone" {
+		t.Fatalf("alive after cleanup: %v", alive)
+	}
+}

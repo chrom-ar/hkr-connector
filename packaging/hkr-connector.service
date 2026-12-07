@@ -10,8 +10,10 @@ EnvironmentFile=-/etc/default/hkr-connector
 ExecStart=/usr/bin/hkr-connector run $HKR_CONNECTOR_FLAGS
 Restart=on-failure
 RestartSec=5
-# 3: revoked in HKr. 4: another connector took over the network.
+# 3: revoked in HKr. 4: another connector took over the network. Both
+# are deliberate ends, not failures.
 RestartPreventExitStatus=3 4
+SuccessExitStatus=3 4
 
 [Install]
 WantedBy=multi-user.target
