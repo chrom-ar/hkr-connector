@@ -27,7 +27,12 @@ can read exactly what it does before you run it. See
   the same connection. `HTTPS_PROXY` is honoured.
 - About 20 GiB of free disk for the toolbox image. Up to 8 GiB of that is a
   cache that makes updates smaller (`hkr-connector run --image-cache-gb N` to
-  change it); the connector gives it up if the disk fills.
+  change it); the connector gives it up if the disk fills. The toolbox may
+  write up to 20 GiB more (`--toolbox-disk-gb`) before it is stopped.
+
+The toolbox may use up to 75% of the machine's memory
+(`--toolbox-memory-gb`) and run up to 4096 processes (`--toolbox-pids`).
+Add these flags to `HKR_CONNECTOR_FLAGS` (see *Raspberry Pi* below).
 
 ## Install
 

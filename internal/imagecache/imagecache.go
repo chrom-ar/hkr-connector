@@ -14,7 +14,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -303,17 +302,16 @@ func (c *Cache) Digest(ref string) string {
 	return c.readRefs()[ref].Digest
 }
 
-// RefFor is the ref loaded from digest into repository; "" for none.
-func (c *Cache) RefFor(repository, digest string) string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	refs := c.readRefs()
-	for _, ref := range slices.Sorted(maps.Keys(refs)) {
-		if refs[ref].Digest == digest && Repository(ref) == repository {
-			return ref
-		}
+// LocalRepository is where the connector loads HKr's images: a name of its
+// own, so loading never moves a tag anything else on the host uses.
+const LocalRepository = "hkr-connector.local/toolbox"
+
+// Tag is the connector's own name for the image of manifest digest.
+func Tag(digest string) (string, bool) {
+	if !validDigest(digest) {
+		return "", false
 	}
-	return ""
+	return LocalRepository + ":" + strings.TrimPrefix(digest, "sha256:"), true
 }
 
 // Repository is ref without its tag or digest.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -84,7 +85,16 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 		return ex.Reason(e)
 	}
 	reporter := newReporter(client, reason, sc.Enforced)
-	a := &agent.Agent{Runtime: engine, Net: fence, Images: images, ConnectorID: state.ConnectorID}
+	owned, err := agent.OpenRecord(filepath.Join(opts.stateDir, "toolboxes.json"))
+	if err != nil {
+		return fmt.Errorf("reading the record of toolboxes: %w", err)
+	}
+	limits := opts.limits
+	if limits.Memory == 0 {
+		limits.Memory = defaultMemory()
+	}
+	slog.Info("toolbox limits", "memory_gib", limits.Memory>>30, "pids", limits.Pids, "disk_gib", opts.diskLimit>>30)
+	a := &agent.Agent{Runtime: engine, Net: fence, Images: images, ConnectorID: state.ConnectorID, Repository: opts.repository, Owned: owned, Limits: limits}
 	go serveLink(ctx, link, up)
 	a.OnStarted = func(pid int, runID string) {
 		reporter.watch(ctx, pid, runID)
@@ -113,6 +123,10 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 		flush()
 	}
 	ex.unfenced = func(ctx context.Context) { stopToolbox(ctx, "fence_update_failed") }
+	go stopWhenOver(ctx, opts.diskLimit, time.Minute, a.DiskUsed, func(ctx context.Context) {
+		slog.Error("the toolbox wrote past its disk limit; stopping it", "limit_gib", opts.diskLimit>>30)
+		stopToolbox(ctx, "disk_limit")
+	})
 	go stopWhenOffline(ctx, offlineLimit, 30*time.Second,
 		func() bool { return client.Session() != nil },
 		func() bool { return a.RunID() != "" },
@@ -152,6 +166,16 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 	defer cancel()
 	a.End(ectx)
 	return err
+}
+
+// defaultMemory is the toolbox's share of this machine's memory: 75%.
+func defaultMemory() int64 {
+	var info unix.Sysinfo_t
+	if err := unix.Sysinfo(&info); err != nil {
+		return 0
+	}
+	total := info.Totalram * uint64(info.Unit) / 4 * 3
+	return int64(min(total, math.MaxInt64))
 }
 
 // offlineLimit is how long a toolbox may run without HKr reachable.

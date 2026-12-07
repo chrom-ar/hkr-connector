@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +13,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"syscall"
@@ -29,6 +32,10 @@ type fakeRuntime struct {
 	state     string
 	failStart bool
 	loaded    []byte
+	copied    []byte
+	usage     int64
+	pruneRepo string
+	pruneKeep []string
 	noImage   bool
 	fullFor   int // provisions that find no disk space
 }
@@ -53,7 +60,12 @@ func (f *fakeRuntime) Load(_ context.Context, tarball io.Reader) error {
 	f.loaded, _ = io.ReadAll(tarball)
 	return nil
 }
-func (f *fakeRuntime) PID(context.Context, string) (int, error) { return 4242, nil }
+func (f *fakeRuntime) PID(context.Context, string) (int, error)     { return 4242, nil }
+func (f *fakeRuntime) Usage(context.Context, string) (int64, error) { return f.usage, nil }
+func (f *fakeRuntime) PruneImages(_ context.Context, repository string, keep ...string) error {
+	f.pruneRepo, f.pruneKeep = repository, keep
+	return nil
+}
 func (f *fakeRuntime) Exec(_ context.Context, _ string, s runtime.ExecSpec) (runtime.ExecResult, error) {
 	f.calls = append(f.calls, "exec:"+strings.Join(s.Cmd, " "))
 	return runtime.ExecResult{Output: []byte("ok"), ExitCode: 0, Duration: time.Millisecond}, nil
@@ -65,7 +77,11 @@ func (f *fakeRuntime) WriteFile(_ context.Context, _ string, path string, b []by
 	f.written[path] = b
 	return nil
 }
-func (f *fakeRuntime) CopyIn(context.Context, string, string, io.Reader) error { return nil }
+func (f *fakeRuntime) CopyIn(_ context.Context, _, _ string, tarball io.Reader) error {
+	var err error
+	f.copied, err = io.ReadAll(tarball)
+	return err
+}
 func (f *fakeRuntime) CopyOut(context.Context, string, string) (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader([]byte("tar"))), nil
 }
@@ -103,7 +119,11 @@ func agent(t *testing.T) (*Agent, *fakeRuntime, *fakeNet) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Agent{Runtime: rt, Net: nw, ConnectorID: "c1", Images: images}, rt, nw
+	owned, err := OpenRecord(filepath.Join(t.TempDir(), "toolboxes.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Agent{Runtime: rt, Net: nw, ConnectorID: "c1", Images: images, Repository: "r", Owned: owned}, rt, nw
 }
 
 // loadedImage relays and loads an image as r:1, and names it as HKr does.
@@ -190,16 +210,54 @@ func contains(list []string, want string) bool {
 	return false
 }
 
-// HKr names containers; the connector acts only on its own.
+// HKr names containers; the connector acts only on those it started. A
+// label proves nothing: an image can carry the connector's label, and
+// every container started from it would too.
 func TestRefusesAContainerItDidNotStart(t *testing.T) {
-	a, rt, _ := agent(t)
+	a, rt, nw := agent(t)
 	if err := a.own(context.Background(), "someone-elses"); err == nil {
 		t.Fatal("acted on a container the connector did not start")
+	}
+	if err := a.own(context.Background(), "c0ffee"); err == nil {
+		t.Fatal("acted on a labelled container it never started")
+	}
+	a.End(context.Background())
+	if contains(rt.calls, "remove") || contains(nw.calls, "unplumb") {
+		t.Fatalf("removed a labelled container it never started: %v", rt.calls)
+	}
+	if res, _ := a.list(context.Background()); len(res["containers"].([]map[string]any)) != 0 {
+		t.Fatalf("listed %v", res)
+	}
+
+	if _, err := a.provision(context.Background(), map[string]any{"image": loadedImage(t, a), "run_id": "run1"}); err != nil {
+		t.Fatal(err)
 	}
 	if err := a.own(context.Background(), "c0ffee"); err != nil {
 		t.Fatalf("refused its own container: %v", err)
 	}
-	_ = rt
+}
+
+// The record of what the connector started outlives it, so a restart can
+// still remove them.
+func TestTheRecordSurvivesARestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "toolboxes.json")
+	r, err := OpenRecord(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Add("c0ffee"); err != nil {
+		t.Fatal(err)
+	}
+	again, err := OpenRecord(path)
+	if err != nil || !again.Has("c0ffee") || again.Has("other") {
+		t.Fatalf("reopened: %v", err)
+	}
+	if err := again.Forget("c0ffee"); err != nil {
+		t.Fatal(err)
+	}
+	if last, _ := OpenRecord(path); last.Has("c0ffee") {
+		t.Fatal("a removed toolbox is still recorded")
+	}
 }
 
 func TestCopyOutStopsBeforePassingTheCap(t *testing.T) {
@@ -270,7 +328,7 @@ func TestImageLoadLoadsAndProvisionReportsTheDigest(t *testing.T) {
 	a, rt, _ := agent(t)
 	manifest, digest := relayed(t, a, []byte("config"), []byte("layer"))
 
-	res, err := a.imageLoad(context.Background(), map[string]any{"ref": "hkr-runner:1", "manifest": manifest, "digest": digest})
+	res, err := a.imageLoad(context.Background(), map[string]any{"ref": "r:1", "manifest": manifest, "digest": digest})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +336,7 @@ func TestImageLoadLoadsAndProvisionReportsTheDigest(t *testing.T) {
 		t.Fatalf("res %v calls %v", res, rt.calls)
 	}
 
-	got, err := a.provision(context.Background(), map[string]any{"image": "hkr-runner@" + digest, "run_id": "run1"})
+	got, err := a.provision(context.Background(), map[string]any{"image": "r@" + digest, "run_id": "run1"})
 	if err != nil || got["digest"] != digest {
 		t.Fatalf("provision %v %v", got, err)
 	}
@@ -337,6 +395,7 @@ func TestAFullDiskAnswersDiskFullExactly(t *testing.T) {
 
 func TestEndRemovesTheToolboxesAnEarlierProcessLeft(t *testing.T) {
 	a, rt, nw := agent(t)
+	_ = a.Owned.Add("c0ffee")
 	a.End(context.Background())
 	if !reflect.DeepEqual(rt.calls, []string{"remove"}) || !reflect.DeepEqual(nw.calls, []string{"unplumb"}) {
 		t.Fatalf("runtime %v, network %v", rt.calls, nw.calls)
@@ -344,20 +403,58 @@ func TestEndRemovesTheToolboxesAnEarlierProcessLeft(t *testing.T) {
 }
 
 // HKr names the image by the digest image_load carried; the toolbox starts
-// from the image the connector loaded and checked for it.
-func TestProvisionStartsTheImageLoadedForTheDigest(t *testing.T) {
+// from the image the connector loaded and checked for it, under the
+// connector's own name, so no other tag on the host is ever moved.
+func TestTheImageIsLoadedAndStartedUnderTheConnectorsOwnName(t *testing.T) {
 	a, rt, _ := agent(t)
 	manifest, digest := relayed(t, a, []byte("config"), []byte("layer"))
-	if _, err := a.imageLoad(context.Background(), map[string]any{"ref": "reg.example/hkr-runner:latest", "manifest": manifest, "digest": digest}); err != nil {
+	if _, err := a.imageLoad(context.Background(), map[string]any{"ref": "r:latest", "manifest": manifest, "digest": digest}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := a.provision(context.Background(), map[string]any{"image": "reg.example/hkr-runner@" + digest, "run_id": "run1"})
-	if err != nil || got["digest"] != digest || rt.spec.Image != "reg.example/hkr-runner:latest" {
+	own := "hkr-connector.local/toolbox:" + strings.TrimPrefix(digest, "sha256:")
+	if tags := repoTags(t, rt.loaded); !reflect.DeepEqual(tags, []string{own}) {
+		t.Fatalf("loaded as %v", tags)
+	}
+	got, err := a.provision(context.Background(), map[string]any{"image": "r@" + digest, "run_id": "run1"})
+	if err != nil || got["digest"] != digest || rt.spec.Image != own {
 		t.Fatalf("provision %v %v, started %q", got, err, rt.spec.Image)
 	}
-	for _, image := range []string{"reg.example/hkr-runner@" + sha([]byte("other")), "reg.example/other@" + digest} {
-		if _, err := a.provision(context.Background(), map[string]any{"image": image, "run_id": "run1"}); err == nil || err.Error() != "image_missing" {
-			t.Errorf("%s: got %v, want image_missing", image, err)
+	if _, err := a.provision(context.Background(), map[string]any{"image": "r@" + sha([]byte("other")), "run_id": "run1"}); err == nil || err.Error() != "image_missing" {
+		t.Errorf("an unloaded digest: %v, want image_missing", err)
+	}
+	if _, err := a.provision(context.Background(), map[string]any{"image": "customer/app@" + digest, "run_id": "run1"}); err == nil || err.Error() == "image_missing" {
+		t.Errorf("another repository: %v", err)
+	}
+}
+
+// Only HKr's own repository is loaded: a ref naming any other is refused.
+func TestImageLoadRefusesAnotherRepository(t *testing.T) {
+	a, rt, _ := agent(t)
+	manifest, digest := relayed(t, a, []byte("config"), []byte("layer"))
+	if _, err := a.imageLoad(context.Background(), map[string]any{"ref": "customer/app:1", "manifest": manifest, "digest": digest}); err == nil {
+		t.Fatal("loaded an image for another repository")
+	}
+	if contains(rt.calls, "load") {
+		t.Fatal("the runtime was asked to load it")
+	}
+}
+
+// repoTags reads the tags a `docker save` tarball gives its image.
+func repoTags(t *testing.T, tarball []byte) []string {
+	t.Helper()
+	tr := tar.NewReader(bytes.NewReader(tarball))
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			t.Fatalf("no manifest.json: %v", err)
+		}
+		if h.Name == "manifest.json" {
+			var index []struct{ RepoTags []string }
+			raw, _ := io.ReadAll(tr)
+			if err := json.Unmarshal(raw, &index); err != nil || len(index) != 1 {
+				t.Fatalf("manifest.json %s", raw)
+			}
+			return index[0].RepoTags
 		}
 	}
 }
@@ -369,5 +466,98 @@ func TestProvisionRefusesAnImageNotNamedByDigest(t *testing.T) {
 	}
 	if contains(rt.calls, "provision") {
 		t.Fatal("the runtime was asked to start it")
+	}
+}
+
+func tarOf(t *testing.T, headers ...*tar.Header) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, h := range headers {
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Size > 0 {
+			_, _ = tw.Write(bytes.Repeat([]byte("x"), int(h.Size)))
+		}
+	}
+	_ = tw.Close()
+	return buf.Bytes()
+}
+
+// The engine would decompress a compressed stream itself, with a tool it
+// may run from inside the toolbox; it only ever gets a plain tar of files,
+// directories and links.
+func TestCopyInPassesOnlyAPlainTar(t *testing.T) {
+	a, rt, _ := agent(t)
+	plain := tarOf(t, &tar.Header{Name: "d/", Typeflag: tar.TypeDir, Mode: 0o755}, &tar.Header{Name: "d/f", Mode: 0o644, Size: 3})
+	if err := a.copyIn(context.Background(), "c0ffee", "/tmp", bytes.NewReader(plain)); err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(bytes.NewReader(rt.copied))
+	var names []string
+	for h, err := tr.Next(); err == nil; h, err = tr.Next() {
+		names = append(names, h.Name)
+	}
+	if !reflect.DeepEqual(names, []string{"d/", "d/f"}) {
+		t.Fatalf("copied %v", names)
+	}
+
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write(plain)
+	_ = zw.Close()
+	device := tarOf(t, &tar.Header{Name: "null", Typeflag: tar.TypeChar, Mode: 0o666, Devmajor: 1, Devminor: 3})
+	for name, input := range map[string][]byte{"gzip": gz.Bytes(), "device": device} {
+		if err := a.copyIn(context.Background(), "c0ffee", "/tmp", bytes.NewReader(input)); err == nil {
+			t.Errorf("%s: copied in", name)
+		}
+	}
+}
+
+func TestProvisionPassesTheLimits(t *testing.T) {
+	a, rt, _ := agent(t)
+	a.Limits = runtime.Limits{Memory: 1 << 30, Pids: 4096}
+	if _, err := a.provision(context.Background(), map[string]any{"image": loadedImage(t, a), "run_id": "run1"}); err != nil {
+		t.Fatal(err)
+	}
+	if rt.spec.Limits != a.Limits {
+		t.Fatalf("limits %+v", rt.spec.Limits)
+	}
+}
+
+func TestDiskUsedIsTheRunningToolboxs(t *testing.T) {
+	a, rt, _ := agent(t)
+	if _, running := a.DiskUsed(context.Background()); running {
+		t.Fatal("a toolbox with none started")
+	}
+	rt.usage = 42
+	if _, err := a.provision(context.Background(), map[string]any{"image": loadedImage(t, a), "run_id": "run1"}); err != nil {
+		t.Fatal(err)
+	}
+	if n, running := a.DiskUsed(context.Background()); !running || n != 42 {
+		t.Fatalf("used %d %v", n, running)
+	}
+	a.cleanup(context.Background(), "c0ffee")
+	if _, running := a.DiskUsed(context.Background()); running {
+		t.Fatal("still running after cleanup")
+	}
+}
+
+// After a load only the new image, and the running toolbox's, are kept.
+func TestImageLoadPrunesTheConnectorsOlderImages(t *testing.T) {
+	a, rt, _ := agent(t)
+	image := loadedImage(t, a)
+	if _, err := a.provision(context.Background(), map[string]any{"image": image, "run_id": "run1"}); err != nil {
+		t.Fatal(err)
+	}
+	running := rt.spec.Image
+	manifest, digest := relayed(t, a, []byte("config2"), []byte("layer2"))
+	if _, err := a.imageLoad(context.Background(), map[string]any{"ref": "r:2", "manifest": manifest, "digest": digest}); err != nil {
+		t.Fatal(err)
+	}
+	newTag, _ := imagecache.Tag(digest)
+	if rt.pruneRepo != imagecache.LocalRepository || !reflect.DeepEqual(rt.pruneKeep, []string{newTag, running}) {
+		t.Fatalf("pruned %s keeping %v", rt.pruneRepo, rt.pruneKeep)
 	}
 }

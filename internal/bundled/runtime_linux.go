@@ -48,6 +48,29 @@ type Runtime struct {
 	claims sync.Mutex
 }
 
+// limitControllers are the cgroup controllers the toolbox's limits need.
+var limitControllers = []string{"memory", "pids"}
+
+// enableControllers hands the limit controllers down from root, as systemd
+// does, so crun can set the toolbox's limits; without them it would refuse
+// to start any toolbox.
+func enableControllers(root string) error {
+	enabled, err := os.ReadFile(filepath.Join(root, "cgroup.subtree_control"))
+	if err != nil {
+		return err
+	}
+	have := strings.Fields(string(enabled))
+	for _, c := range limitControllers {
+		if slices.Contains(have, c) {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte("+"+c), 0); err != nil {
+			return fmt.Errorf("the bundled runtime needs the %s cgroup controller to limit the toolbox, and could not enable it: %w", c, err)
+		}
+	}
+	return nil
+}
+
 // New prepares the bundled runtime under dir, or says what the machine
 // lacks for it.
 func New(dir string) (*Runtime, error) {
@@ -57,6 +80,9 @@ func New(dir string) (*Runtime, error) {
 	}
 	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
 		return nil, errors.New("the bundled runtime needs cgroup v2")
+	}
+	if err := enableControllers("/sys/fs/cgroup"); err != nil {
+		return nil, err
 	}
 	crun, err := Crun(filepath.Join(dir, "bin"))
 	if err != nil {
@@ -494,3 +520,12 @@ func (r *Runtime) List(ctx context.Context, label, value string) ([]runtime.Cont
 	}
 	return out, nil
 }
+
+// Usage is the size of what the toolbox wrote: its overlay's upper layer.
+func (r *Runtime) Usage(_ context.Context, id string) (int64, error) {
+	return diskUsage(filepath.Join(r.bundle(id), "upper"))
+}
+
+// PruneImages has nothing to do: Load already drops the images no toolbox
+// uses.
+func (r *Runtime) PruneImages(context.Context, string, ...string) error { return nil }

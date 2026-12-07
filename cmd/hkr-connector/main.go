@@ -20,6 +20,7 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/bundled"
 	"github.com/chrom-ar/hkr-connector/internal/identity"
 	"github.com/chrom-ar/hkr-connector/internal/imagecache"
+	"github.com/chrom-ar/hkr-connector/internal/runtime"
 	"github.com/chrom-ar/hkr-connector/internal/tunnel"
 )
 
@@ -132,6 +133,10 @@ func runCmd(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	dir := fs.String("state-dir", defaultStateDir, "where the identity is kept")
 	cacheGB := fs.Int64("image-cache-gb", imagecache.DefaultLimit>>30, "how much of the toolbox image to keep, in GiB")
+	repository := fs.String("image-repository", defaultImageRepository, "HKr's toolbox image repository, the only one loaded or started")
+	memoryGB := fs.Int64("toolbox-memory-gb", 0, "the most memory the toolbox may use, in GiB (default: 75% of this machine's)")
+	pids := fs.Int64("toolbox-pids", 4096, "the most processes the toolbox may run")
+	diskGB := fs.Int64("toolbox-disk-gb", 20, "the most the toolbox may write to disk, in GiB; past it the toolbox is stopped")
 	var interfaces []string
 	fs.Func("interface", "test only the networks on this interface (repeatable; default: every private network)", func(name string) error {
 		interfaces = append(interfaces, name)
@@ -144,6 +149,9 @@ func runCmd(args []string) error {
 	if *cacheGB < 1 {
 		return errors.New("--image-cache-gb must be at least 1")
 	}
+	if *memoryGB < 0 || *pids < 1 || *diskGB < 1 {
+		return errors.New("--toolbox-memory-gb, --toolbox-pids and --toolbox-disk-gb must be positive")
+	}
 	state, key, err := identity.Load(*dir)
 	if err != nil {
 		return err
@@ -153,14 +161,24 @@ func runCmd(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return run(ctx, runOptions{stateDir: *dir, imageCache: *cacheGB << 30, interfaces: interfaces}, state, key)
+	opts := runOptions{
+		stateDir: *dir, imageCache: *cacheGB << 30, interfaces: interfaces, repository: *repository,
+		limits: runtime.Limits{Memory: *memoryGB << 30, Pids: *pids}, diskLimit: *diskGB << 30,
+	}
+	return run(ctx, opts, state, key)
 }
+
+// defaultImageRepository is HKr production's toolbox image.
+const defaultImageRepository = "539247475729.dkr.ecr.sa-east-1.amazonaws.com/hkr-runner"
 
 // runOptions are the run command's flags.
 type runOptions struct {
 	stateDir   string
 	imageCache int64
 	interfaces []string // the only ones to test; empty for all
+	repository string   // HKr's toolbox image repository
+	limits     runtime.Limits
+	diskLimit  int64 // bytes the toolbox may write
 }
 
 // httpClient honours HTTPS_PROXY, for corporate egress.

@@ -168,7 +168,8 @@ func TestARealEngineRunsAToolbox(t *testing.T) {
 			_ = resp.Body.Close()
 		}
 	})
-	started, err := e.Provision(ctx, Spec{Image: testImage, RunID: "enginetest", ConnectorID: "c1", Workdir: "/work", Env: [][2]string{{"FROM_RUN", "run"}}})
+	limits := Limits{Memory: 512 << 20, Pids: 256}
+	started, err := e.Provision(ctx, Spec{Image: testImage, RunID: "enginetest", ConnectorID: "c1", Workdir: "/work", Env: [][2]string{{"FROM_RUN", "run"}}, Limits: limits})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,6 +181,18 @@ func TestARealEngineRunsAToolbox(t *testing.T) {
 	}
 	if pid, err := e.PID(ctx, id); err != nil || pid <= 1 {
 		t.Errorf("pid %d %v", pid, err)
+	}
+	var inspect struct {
+		HostConfig struct {
+			Memory, MemorySwap int64
+			PidsLimit          *int64
+		}
+	}
+	if err := e.json(ctx, http.MethodGet, "/containers/"+id+"/json", nil, &inspect); err != nil {
+		t.Fatal(err)
+	}
+	if h := inspect.HostConfig; h.Memory != limits.Memory || h.MemorySwap != limits.Memory || h.PidsLimit == nil || *h.PidsLimit != limits.Pids {
+		t.Errorf("limits applied %+v", h)
 	}
 	if list, err := e.List(ctx, "hkr.connector", "c1"); err != nil || len(list) != 1 || list[0].ID != id || list[0].RunID != "enginetest" {
 		t.Errorf("list %+v %v", list, err)
@@ -196,6 +209,9 @@ func TestARealEngineRunsAToolbox(t *testing.T) {
 	}
 	if names := copiedOut(ctx, t, e, id, "/tmp/in"); !slices.Contains(names, "in/copied") {
 		t.Errorf("copy out gave %v", names)
+	}
+	if used, err := e.Usage(ctx, id); err != nil || used <= 0 {
+		t.Errorf("usage %d %v after writing files", used, err)
 	}
 
 	res, err := e.Exec(ctx, id, ExecSpec{Cmd: []string{"/helper", "-test.run=^TestHelperLook$"}, Workdir: "/tmp", Env: []string{"FROM_EXEC=exec"}})

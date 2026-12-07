@@ -5,7 +5,7 @@ TOOL      := go tool -modfile=tools/go.mod
 HOSTTOOL   = $$($(TOOL) -n $(1))
 PLATFORMS := linux/amd64 linux/arm64 darwin/arm64
 
-.PHONY: crun check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns build reproduce release release-check release-snapshot third-party fuzz engine.test
+.PHONY: crun check deps update fmt tidy vet staticcheck lint test vulncheck cross netns-deps netns-cgroup netns build reproduce release release-check release-snapshot third-party fuzz engine.test
 
 check: crun fmt tidy vet staticcheck lint test vulncheck cross
 
@@ -72,9 +72,15 @@ cross:
 
 # The boundary, for real: root on Linux >= 5.16 with iproute2, nftables and
 # util-linux. From a Mac:
-#   docker run --rm --privileged -v "$PWD":/src -w /src golang:1.27 make netns-deps netns
+#   docker run --rm --privileged -v "$PWD":/src -w /src golang:1.27 make netns-deps netns-cgroup netns
 netns-deps:
 	apt-get update -qq && apt-get install -y -qq iproute2 nftables util-linux iputils-ping curl
+
+# In a container only: its root cgroup holds processes, so it cannot hand
+# controllers down as a host's root does. This moves them to a child first.
+netns-cgroup:
+	mkdir -p /sys/fs/cgroup/init
+	for p in $$(cat /sys/fs/cgroup/cgroup.procs); do echo $$p > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true; done
 
 netns: crun
 	go test -tags netns -count=1 -v ./internal/netplumb/

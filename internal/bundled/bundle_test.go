@@ -160,3 +160,15 @@ func TestTheUsersGroupsComeFromTheImage(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigLimitsTheToolbox(t *testing.T) {
+	img := image(t, "root:x:0:0::/root:/bin/sh\n", "root:x:0:\n")
+	s, err := Config(img, runtime.Spec{RunID: "r1", Limits: runtime.Limits{Memory: 6 << 30, Pids: 4096}}, "hkr-r1", paths, "6.8.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := s.Linux.Resources
+	if r.Memory == nil || *r.Memory.Limit != 6<<30 || *r.Memory.Swap != 6<<30 || r.Pids == nil || *r.Pids.Limit != 4096 {
+		t.Fatalf("resources %+v", r)
+	}
+}

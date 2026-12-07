@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -195,8 +196,13 @@ func newRuntime(t *testing.T, dir string) *Runtime {
 
 func provision(t *testing.T, rt *Runtime, runID string) string {
 	t.Helper()
+	return provisionWith(t, rt, runID, runtime.Limits{})
+}
+
+func provisionWith(t *testing.T, rt *Runtime, runID string, limits runtime.Limits) string {
+	t.Helper()
 	toolboxImage(t, rt, "toolbox:"+runID)
-	started, err := rt.Provision(context.Background(), runtime.Spec{Image: "toolbox:" + runID, RunID: runID, ConnectorID: "c1", Workdir: "/work"})
+	started, err := rt.Provision(context.Background(), runtime.Spec{Image: "toolbox:" + runID, RunID: runID, ConnectorID: "c1", Workdir: "/work", Limits: limits})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,3 +391,30 @@ func run(ctx context.Context, args ...string) error {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// The kernel holds the toolbox to its limits, and what it writes is
+// measured.
+func TestTheToolboxIsHeldToItsLimits(t *testing.T) {
+	rt := newRuntime(t, runtimeDir(t))
+	id := provisionWith(t, rt, "rlim", runtime.Limits{Memory: 256 << 20, Pids: 64})
+	cgroup := filepath.Join("/sys/fs/cgroup/hkr-connector", id)
+	for file, want := range map[string]string{"memory.max": "268435456", "memory.swap.max": "0", "pids.max": "64"} {
+		raw, err := os.ReadFile(filepath.Join(cgroup, file))
+		if err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if got := strings.TrimSpace(string(raw)); got != want {
+			t.Errorf("%s is %s, want %s", file, got, want)
+		}
+	}
+	before, err := rt.Usage(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.WriteFile(context.Background(), id, "/tmp/big", make([]byte, 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := rt.Usage(context.Background(), id); after < before+1<<20 {
+		t.Fatalf("usage %d then %d after writing 1 MiB", before, after)
+	}
+}

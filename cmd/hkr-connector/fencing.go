@@ -85,3 +85,20 @@ func (o *outbox) flush(send func(map[string]any) error) {
 		o.pending = o.pending[1:]
 	}
 }
+
+// stopWhenOver stops the toolbox once what it wrote passes limit bytes.
+// used reports the running toolbox's usage, and false when none runs.
+func stopWhenOver(ctx context.Context, limit int64, every time.Duration, used func(context.Context) (int64, bool), stop func(context.Context)) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		if n, running := used(ctx); running && n > limit {
+			stop(ctx)
+		}
+	}
+}

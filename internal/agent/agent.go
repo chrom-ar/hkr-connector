@@ -4,12 +4,14 @@
 package agent
 
 import (
+	"archive/tar"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +32,8 @@ type Runtime interface {
 	Exec(ctx context.Context, id string, s runtime.ExecSpec) (runtime.ExecResult, error)
 	WriteFile(ctx context.Context, id, path string, contents []byte) error
 	CopyIn(ctx context.Context, id, dir string, tarball io.Reader) error
+	Usage(ctx context.Context, id string) (int64, error)
+	PruneImages(ctx context.Context, repository string, keep ...string) error
 	CopyOut(ctx context.Context, id, dir string) (io.ReadCloser, error)
 	State(ctx context.Context, id string) (string, error)
 	Stop(ctx context.Context, id string) error
@@ -49,17 +53,24 @@ type Agent struct {
 	Net         Net
 	Images      *imagecache.Cache
 	ConnectorID string
+	// Repository is HKr's toolbox image repository, the only one loaded.
+	Repository string
+	// Owned is what the connector started, the only containers it acts on.
+	Owned *Record
+	// Limits bound what a toolbox may take of the host.
+	Limits runtime.Limits
 	// OnStarted runs once a toolbox is fenced, e.g. to read its refusals.
 	OnStarted func(pid int, runID string)
 	// OnStopped runs when it is torn down.
 	OnStopped func()
 
-	mu      sync.Mutex
-	runID   string
-	image   string // the running toolbox's
-	loaded  string // the image loaded last
-	address netip.Prefix
-	scripts atomic.Int64
+	mu        sync.Mutex
+	runID     string
+	container string // the running toolbox
+	image     string // the running toolbox's
+	loaded    string // the image loaded last
+	address   netip.Prefix
+	scripts   atomic.Int64
 	// loading is held while the runtime reads the cached blobs.
 	loading sync.RWMutex
 }
@@ -98,7 +109,7 @@ func (a *Agent) Handle(ctx context.Context, r *tunnel.Request) {
 			err = a.Runtime.WriteFile(ctx, id, frame.String(r.Args, "path"), contents)
 		}
 	case "copy_in":
-		err = a.Runtime.CopyIn(ctx, id, frame.String(r.Args, "path"), r.Input)
+		err = a.copyIn(ctx, id, frame.String(r.Args, "path"), r.Input)
 	case "copy_out":
 		err = a.copyOut(ctx, r, id)
 	case "stop":
@@ -164,7 +175,7 @@ func diskFull(err error) bool {
 // own refuses a container this connector did not start: HKr names
 // containers, and nothing it says reaches any other on the host.
 func (a *Agent) own(ctx context.Context, id string) error {
-	list, err := a.Runtime.List(ctx, "hkr.connector", a.ConnectorID)
+	list, err := a.toolboxes(ctx, "hkr.connector", a.ConnectorID)
 	if err != nil {
 		return err
 	}
@@ -186,6 +197,7 @@ func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]
 		Workdir:     frame.String(args, "workdir"),
 		RunID:       frame.String(args, "run_id"),
 		ConnectorID: a.ConnectorID,
+		Limits:      a.Limits,
 	}
 	if env, ok := args["env"].([]any); ok {
 		for _, kv := range env {
@@ -207,12 +219,16 @@ func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]
 	if err != nil {
 		return nil, err
 	}
+	if err := a.Owned.Add(started.ID); err != nil {
+		_ = a.Runtime.Remove(context.WithoutCancel(ctx), started.ID)
+		return nil, fmt.Errorf("could not record the toolbox: %w", err)
+	}
 	pid, err := a.Runtime.PID(ctx, started.ID)
 	if err == nil {
 		var addr netip.Prefix
 		if addr, err = a.Net.Plumb(ctx, pid); err == nil {
 			a.mu.Lock()
-			a.runID, a.address, a.image = spec.RunID, addr, spec.Image
+			a.runID, a.container, a.address, a.image = spec.RunID, started.ID, addr, spec.Image
 			a.mu.Unlock()
 			a.pin()
 			if a.OnStarted != nil {
@@ -226,19 +242,30 @@ func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]
 	return nil, fmt.Errorf("could not fence the toolbox: %w", err)
 }
 
-// loadedAs is the ref the image HKr names, repository@digest, was loaded
-// under by image_load: the toolbox starts only from an image the connector
-// loaded and checked itself.
+// loadedAs is the connector's own name for the image HKr names,
+// repository@digest: the toolbox starts only from an image of HKr's
+// repository that the connector loaded and checked itself.
 func (a *Agent) loadedAs(image string) (string, error) {
 	repository, digest, ok := strings.Cut(image, "@")
-	if !ok || !strings.HasPrefix(digest, "sha256:") {
+	tag, valid := imagecache.Tag(digest)
+	if !ok || !valid {
 		return "", errors.New("the image must be named by digest, as repository@sha256:…")
 	}
-	ref := a.Images.RefFor(repository, digest)
-	if ref == "" {
+	if err := a.ours(repository); err != nil {
+		return "", err
+	}
+	if a.Images.Digest(tag) != digest {
 		return "", runtime.ErrImageMissing
 	}
-	return ref, nil
+	return tag, nil
+}
+
+// ours refuses any repository but HKr's toolbox image's.
+func (a *Agent) ours(repository string) error {
+	if repository != a.Repository {
+		return fmt.Errorf("only HKr's toolbox image, %s, is loaded or started here, not %s", a.Repository, repository)
+	}
+	return nil
 }
 
 func (a *Agent) exec(ctx context.Context, id string, args map[string]any) ([]byte, map[string]any, error) {
@@ -289,6 +316,40 @@ const MaxCopyOut = 512 << 20
 // ErrCopyOutTooLarge is the answer HKr maps to a clear run error.
 var ErrCopyOutTooLarge = errors.New("copy_out_too_large")
 
+// copyIn writes HKr's stream into the toolbox as a fresh plain tar, so the
+// engine never decompresses anything itself, and only files, directories
+// and links arrive.
+func (a *Agent) copyIn(ctx context.Context, id, dir string, stream io.Reader) error {
+	pr, pw := io.Pipe()
+	go func() { pw.CloseWithError(rewriteTar(tar.NewWriter(pw), tar.NewReader(stream))) }()
+	err := a.Runtime.CopyIn(ctx, id, dir, pr)
+	_ = pr.CloseWithError(errors.New("copy_in ended"))
+	return err
+}
+
+func rewriteTar(tw *tar.Writer, tr *tar.Reader) error {
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return tw.Close()
+		}
+		if err != nil {
+			return fmt.Errorf("copy_in takes a plain tar: %w", err)
+		}
+		switch h.Typeflag {
+		case tar.TypeReg, tar.TypeDir, tar.TypeSymlink, tar.TypeLink:
+		default:
+			return fmt.Errorf("copy_in takes files, directories and links, not %q (type %c)", h.Name, h.Typeflag)
+		}
+		if err := tw.WriteHeader(h); err != nil {
+			return err
+		}
+		if _, err := io.Copy(tw, tr); err != nil {
+			return err
+		}
+	}
+}
+
 func (a *Agent) copyOut(ctx context.Context, r *tunnel.Request, id string) error {
 	tarball, err := a.Runtime.CopyOut(ctx, id, frame.String(r.Args, "path"))
 	if err != nil {
@@ -338,12 +399,19 @@ func (a *Agent) imageBlob(args map[string]any, body io.Reader) error {
 	return a.Images.Put(frame.String(args, "digest"), frame.Int(args, "size"), body)
 }
 
-// imageLoad loads a relayed image into the runtime, tagged ref.
+// imageLoad loads a relayed image of HKr's repository into the runtime,
+// under the connector's own name for it.
 func (a *Agent) imageLoad(ctx context.Context, args map[string]any) (map[string]any, error) {
-	ref := frame.String(args, "ref")
+	if err := a.ours(imagecache.Repository(frame.String(args, "ref"))); err != nil {
+		return nil, err
+	}
 	m, err := imagecache.ParseManifest(frame.String(args, "manifest"), frame.String(args, "digest"))
 	if err != nil {
 		return nil, err
+	}
+	ref, ok := imagecache.Tag(m.Digest)
+	if !ok {
+		return nil, imagecache.ErrBadManifest
 	}
 	a.loading.RLock()
 	defer a.loading.RUnlock()
@@ -360,8 +428,15 @@ func (a *Agent) imageLoad(ctx context.Context, args map[string]any) (map[string]
 	}
 	a.mu.Lock()
 	a.loaded = ref
+	keep := []string{ref}
+	if a.image != "" && a.image != ref {
+		keep = append(keep, a.image)
+	}
 	a.mu.Unlock()
 	a.pin()
+	if err := a.Runtime.PruneImages(ctx, imagecache.LocalRepository, keep...); err != nil {
+		slog.Warn("could not remove the toolbox's older images", "error", err)
+	}
 	return map[string]any{"image_id": m.Config, "digest": m.Digest}, nil
 }
 
@@ -390,7 +465,7 @@ func (a *Agent) pin() {
 // End removes every toolbox this connector started. Once HKr has revoked it,
 // nothing else will.
 func (a *Agent) End(ctx context.Context) {
-	list, err := a.Runtime.List(ctx, "hkr.connector", a.ConnectorID)
+	list, err := a.toolboxes(ctx, "hkr.connector", a.ConnectorID)
 	if err != nil {
 		slog.Error("could not look for toolboxes to remove", "error", err)
 	}
@@ -399,13 +474,39 @@ func (a *Agent) End(ctx context.Context) {
 	}
 }
 
+// DiskUsed is how much the running toolbox has written, and false when
+// none runs.
+func (a *Agent) DiskUsed(ctx context.Context) (int64, bool) {
+	a.mu.Lock()
+	id := a.container
+	a.mu.Unlock()
+	if id == "" {
+		return 0, false
+	}
+	n, err := a.Runtime.Usage(ctx, id)
+	if err != nil {
+		slog.Warn("could not measure the toolbox's disk use", "error", err)
+		return 0, false
+	}
+	return n, true
+}
+
+// toolboxes are the containers the runtime lists with label=value that
+// this connector started.
+func (a *Agent) toolboxes(ctx context.Context, label, value string) ([]runtime.Container, error) {
+	list, err := a.Runtime.List(ctx, label, value)
+	return slices.DeleteFunc(list, func(c runtime.Container) bool { return !a.Owned.Has(c.ID) }), err
+}
+
 func (a *Agent) cleanup(ctx context.Context, id string) {
 	if err := a.Runtime.Remove(ctx, id); err != nil {
 		slog.Error("could not remove the toolbox", "container", id, "error", err)
+	} else if err := a.Owned.Forget(id); err != nil {
+		slog.Warn("could not update the record of toolboxes", "error", err)
 	}
 	a.Net.Unplumb(ctx)
 	a.mu.Lock()
-	a.runID, a.address, a.image = "", netip.Prefix{}, ""
+	a.runID, a.container, a.address, a.image = "", "", netip.Prefix{}, ""
 	a.mu.Unlock()
 	a.pin()
 	if a.OnStopped != nil {
@@ -414,7 +515,7 @@ func (a *Agent) cleanup(ctx context.Context, id string) {
 }
 
 func (a *Agent) find(ctx context.Context, runID string) (map[string]any, error) {
-	list, err := a.Runtime.List(ctx, "hkr.run_id", runID)
+	list, err := a.toolboxes(ctx, "hkr.run_id", runID)
 	if err != nil {
 		return nil, err
 	}
@@ -427,7 +528,7 @@ func (a *Agent) find(ctx context.Context, runID string) (map[string]any, error) 
 }
 
 func (a *Agent) list(ctx context.Context) (map[string]any, error) {
-	list, err := a.Runtime.List(ctx, "hkr.connector", a.ConnectorID)
+	list, err := a.toolboxes(ctx, "hkr.connector", a.ConnectorID)
 	if err != nil {
 		return nil, err
 	}

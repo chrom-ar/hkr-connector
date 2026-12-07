@@ -121,6 +121,13 @@ type Spec struct {
 	Workdir     string
 	RunID       string
 	ConnectorID string
+	Limits      Limits
+}
+
+// Limits bound what the toolbox may take of the host; zero is no limit.
+type Limits struct {
+	Memory int64 // bytes, swap included
+	Pids   int64
 }
 
 // Started is the container HKr will drive.
@@ -155,7 +162,15 @@ func (e *Engine) Provision(ctx context.Context, s Spec) (Started, error) {
 			"SecurityOpt": []string{"seccomp=" + seccomp, "no-new-privileges"},
 			"ExtraHosts":  []string{LinkHost},
 			"Init":        true,
+			"LogConfig":   map[string]any{"Type": "json-file", "Config": map[string]string{"max-size": "10m", "max-file": "3"}},
 		},
+	}
+	host := body["HostConfig"].(map[string]any)
+	if m := s.Limits.Memory; m > 0 {
+		host["Memory"], host["MemorySwap"] = m, m
+	}
+	if p := s.Limits.Pids; p > 0 {
+		host["PidsLimit"] = p
 	}
 	var created struct{ Id string }
 	if err := e.json(ctx, http.MethodPost, "/containers/create?name=hkr-"+url.QueryEscape(s.RunID), body, &created); err != nil {
@@ -204,6 +219,31 @@ func (e *Engine) Load(ctx context.Context, tarball io.Reader) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	return progressError(resp.Body)
+}
+
+// PruneImages removes the tags of repository but keep. An image a
+// container still uses stays: the engine refuses to remove it.
+func (e *Engine) PruneImages(ctx context.Context, repository string, keep ...string) error {
+	filters, _ := json.Marshal(map[string][]string{"reference": {repository}})
+	var images []struct{ RepoTags []string }
+	if err := e.json(ctx, http.MethodGet, "/images/json?filters="+url.QueryEscape(string(filters)), nil, &images); err != nil {
+		return err
+	}
+	var errs []error
+	for _, img := range images {
+		for _, tag := range img.RepoTags {
+			if !strings.HasPrefix(tag, repository+":") || slices.Contains(keep, tag) {
+				continue
+			}
+			resp, err := e.do(ctx, http.MethodDelete, "/images/"+tag, nil, nil, map[int]bool{404: true, 409: true})
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			_ = resp.Body.Close()
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // progressError reads an Engine API progress stream, in which an error
@@ -353,6 +393,15 @@ func (e *Engine) State(ctx context.Context, id string) (string, error) {
 		return "running", nil
 	}
 	return "stopped", nil
+}
+
+// Usage is the size of what the container wrote, its writable layer.
+func (e *Engine) Usage(ctx context.Context, id string) (int64, error) {
+	var c struct{ SizeRw int64 }
+	if err := e.json(ctx, http.MethodGet, "/containers/"+id+"/json?size=1", nil, &c); err != nil {
+		return 0, err
+	}
+	return c.SizeRw, nil
 }
 
 // Stop stops the container, giving it 10 s.

@@ -83,9 +83,20 @@ func Config(img Image, s runtime.Spec, id string, paths BundlePaths, kernel stri
 			Seccomp:       seccomp,
 			MaskedPaths:   maskedPaths,
 			ReadonlyPaths: readonlyPaths,
-			Resources:     &specs.LinuxResources{Devices: devices()},
+			Resources:     resources(s.Limits),
 		},
 	}, nil
+}
+
+func resources(l runtime.Limits) *specs.LinuxResources {
+	r := &specs.LinuxResources{Devices: devices()}
+	if m := l.Memory; m > 0 {
+		r.Memory = &specs.LinuxMemory{Limit: &m, Swap: &m}
+	}
+	if p := l.Pids; p > 0 {
+		r.Pids = &specs.LinuxPids{Limit: &p}
+	}
+	return r
 }
 
 // environment is the image's, overlaid by the run's, plus HOSTNAME as

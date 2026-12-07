@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +31,7 @@ type fakeEngine struct {
 	noStart bool
 	podman  bool
 	seccomp []byte // the profile, when it came as a file
+	deleted []string
 }
 
 func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
@@ -52,6 +54,18 @@ func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"stream":"Loaded image: hkr-runner:1\n"}`))
+	case r.Method == http.MethodGet && path == "/images/json":
+		if !strings.Contains(r.URL.Query().Get("filters"), "hkr-connector.local/toolbox") {
+			t := []byte(`[{"RepoTags":["customer/app:1"]}]`)
+			_, _ = w.Write(t)
+			return
+		}
+		_, _ = w.Write([]byte(`[{"RepoTags":["hkr-connector.local/toolbox:aa"]},{"RepoTags":["hkr-connector.local/toolbox:bb"]},{"RepoTags":["hkr-connector.local/toolbox:cc"]}]`))
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/images/"):
+		f.mu.Lock()
+		f.deleted = append(f.deleted, strings.TrimPrefix(path, "/images/"))
+		f.mu.Unlock()
+		_, _ = w.Write([]byte(`[]`))
 	case r.Method == http.MethodPost && path == "/containers/create" && f.noImage:
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"message":"No such image: r/i:t"}`))
@@ -79,7 +93,7 @@ func (f *fakeEngine) handler(w http.ResponseWriter, r *http.Request) {
 		f.archive, _ = io.ReadAll(r.Body)
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodGet && path == "/containers/c0ffee/json":
-		_, _ = w.Write([]byte(`{"State":{"Running":true}}`))
+		_, _ = w.Write([]byte(`{"State":{"Running":true},"SizeRw":12345}`))
 	case r.Method == http.MethodGet && path == "/containers/gone/json":
 		w.WriteHeader(http.StatusNotFound)
 	default:
@@ -296,5 +310,42 @@ func TestAContainerThatDoesNotStartIsRemoved(t *testing.T) {
 	}
 	if last := f.calls[len(f.calls)-1]; last != "DELETE /v1.41/containers/c0ffee" {
 		t.Fatalf("left the container behind: %v", f.calls)
+	}
+}
+
+// The toolbox cannot take the host's memory or processes: it gets no swap
+// beyond its memory, and its log is capped.
+func TestProvisionLimitsTheToolbox(t *testing.T) {
+	e, f := engine(t)
+	_, err := e.Provision(context.Background(), Spec{Image: "r/i:t", RunID: "run1", ConnectorID: "c1", Limits: Limits{Memory: 6 << 30, Pids: 4096}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := f.created["HostConfig"].(map[string]any)
+	if host["Memory"] != float64(6<<30) || host["MemorySwap"] != float64(6<<30) || host["PidsLimit"] != float64(4096) {
+		t.Fatalf("memory %v swap %v pids %v", host["Memory"], host["MemorySwap"], host["PidsLimit"])
+	}
+	logs, _ := host["LogConfig"].(map[string]any)
+	if logs == nil || logs["Config"].(map[string]any)["max-size"] == nil {
+		t.Fatalf("log config %v", host["LogConfig"])
+	}
+}
+
+func TestUsageIsTheWritableLayersSize(t *testing.T) {
+	e, _ := engine(t)
+	if got, err := e.Usage(context.Background(), "c0ffee"); err != nil || got != 12345 {
+		t.Fatalf("usage %d %v", got, err)
+	}
+}
+
+// Only the connector's own images are pruned, and only those it no longer
+// needs.
+func TestPruneImagesRemovesOnlyTheConnectorsOthers(t *testing.T) {
+	e, f := engine(t)
+	if err := e.PruneImages(context.Background(), "hkr-connector.local/toolbox", "hkr-connector.local/toolbox:bb"); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.deleted, []string{"hkr-connector.local/toolbox:aa", "hkr-connector.local/toolbox:cc"}) {
+		t.Fatalf("deleted %v", f.deleted)
 	}
 }

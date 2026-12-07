@@ -114,3 +114,33 @@ type atomicBool struct{ v atomic.Bool }
 
 func (b *atomicBool) get() bool  { return b.v.Load() }
 func (b *atomicBool) set(v bool) { b.v.Store(v) }
+
+// A toolbox that writes past its disk limit is stopped, once.
+func TestTheToolboxStopsPastItsDiskLimit(t *testing.T) {
+	var used atomic.Int64
+	used.Store(10)
+	stopped := make(chan struct{}, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stopWhenOver(ctx, 100, 5*time.Millisecond, func(context.Context) (int64, bool) { return used.Load(), used.Load() > 0 }, func(context.Context) {
+		used.Store(0)
+		stopped <- struct{}{}
+	})
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-stopped:
+		t.Fatal("stopped under the limit")
+	default:
+	}
+	used.Store(101)
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("never stopped past the limit")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("stopped twice")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
