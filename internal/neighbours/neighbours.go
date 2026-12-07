@@ -1,7 +1,7 @@
 // Package neighbours finds the hardware addresses of the hosts a customer
 // excluded, so the boundary can refuse them at L2 too. It learns them from
-// three places: the host's neighbour table, a single ARP request to each
-// address of a small IPv4 exclusion, and frames excluded hosts send onto the
+// three places: the host's neighbour table, a single ARP request or
+// neighbour solicitation to each address of a small exclusion, and frames excluded hosts send onto the
 // segment, which the toolbox's fence logs (netplumb.SeenGroup).
 package neighbours
 
@@ -16,11 +16,13 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/boundary"
 )
 
-// ParseIPNeigh reads `ip -j neigh show`. Entries without a hardware address
-// (FAILED, INCOMPLETE) are skipped.
-func ParseIPNeigh(out []byte) ([]boundary.Neighbour, error) {
+// ParseIPNeigh reads `ip -j neigh show`, keeping the entries of devs: the
+// boundary's interfaces, never the toolbox's link, where the toolbox could
+// write. Entries without a hardware address (FAILED, INCOMPLETE) are skipped.
+func ParseIPNeigh(out []byte, devs []string) ([]boundary.Neighbour, error) {
 	var entries []struct {
 		Dst    string `json:"dst"`
+		Dev    string `json:"dev"`
 		LLAddr string `json:"lladdr"`
 	}
 	if err := json.Unmarshal(out, &entries); err != nil {
@@ -28,6 +30,9 @@ func ParseIPNeigh(out []byte) ([]boundary.Neighbour, error) {
 	}
 	var found []boundary.Neighbour
 	for _, e := range entries {
+		if !slices.Contains(devs, e.Dev) {
+			continue
+		}
 		ip, err := netip.ParseAddr(e.Dst)
 		if err != nil {
 			continue
@@ -79,15 +84,16 @@ func sourceOf(p []byte, protocol uint16) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// minProbedBits makes the largest IPv4 exclusion probed with ARP a /24.
-const minProbedBits = 24
+// maxProbedHostBits makes the largest exclusion probed a /24 or a /120:
+// 256 addresses.
+const maxProbedHostBits = 8
 
-// ProbeTargets are the addresses of the IPv4 exclusions small enough to
-// probe, inside a segment, without their network and broadcast addresses.
+// ProbeTargets are the addresses of the exclusions small enough to probe,
+// inside a segment, without their network and broadcast addresses.
 func ProbeTargets(b boundary.Boundary) []netip.Addr {
 	var out []netip.Addr
 	for _, e := range b.Excluded {
-		if !e.Addr().Is4() || e.Bits() < minProbedBits {
+		if e.Addr().BitLen()-e.Bits() > maxProbedHostBits {
 			continue
 		}
 		for a := e.Masked().Addr(); e.Contains(a); a = a.Next() {
@@ -103,8 +109,11 @@ func inSegment(b boundary.Boundary, a netip.Addr) bool {
 	return slices.ContainsFunc(b.Segments, func(s netip.Prefix) bool { return s.Contains(a) })
 }
 
-// isEdge is a segment's network or broadcast address.
+// isEdge is an IPv4 segment's network or broadcast address.
 func isEdge(b boundary.Boundary, a netip.Addr) bool {
+	if a.Is6() {
+		return false
+	}
 	for _, s := range b.Segments {
 		if s.Contains(a) && s.Bits() < 31 && (a == s.Masked().Addr() || a.Next().IsValid() && !s.Contains(a.Next())) {
 			return true
@@ -113,16 +122,32 @@ func isEdge(b boundary.Boundary, a netip.Addr) bool {
 	return false
 }
 
-// Table is what the connector has learned: the latest hardware address seen
-// for each address. It is safe for concurrent use.
+// maxPerHost caps the hardware addresses kept for one address, so a flood of
+// forged frames cannot grow the table without end.
+const maxPerHost = 8
+
+// Table is what the connector has learned: every hardware address seen for
+// each address, up to maxPerHost, so a forged frame never replaces the real
+// device's. It is safe for concurrent use.
 type Table struct {
 	mu    sync.Mutex
-	known map[netip.Addr]net.HardwareAddr
+	known map[netip.Addr]*entry
+}
+
+type entry struct {
+	macs   []net.HardwareAddr
+	latest net.HardwareAddr
 }
 
 // NewTable starts empty.
 func NewTable() *Table {
-	return &Table{known: map[netip.Addr]net.HardwareAddr{}}
+	return &Table{known: map[netip.Addr]*entry{}}
+}
+
+// Usable is a hardware address the fence can refuse without refusing more
+// than one device: six bytes, unicast, not zero.
+func Usable(mac net.HardwareAddr) bool {
+	return len(mac) == 6 && mac[0]&1 == 0 && !bytes.Equal(mac, make(net.HardwareAddr, 6))
 }
 
 // Learn records found and reports whether anything changed.
@@ -131,24 +156,48 @@ func (t *Table) Learn(found ...boundary.Neighbour) bool {
 	defer t.mu.Unlock()
 	changed := false
 	for _, n := range found {
-		ip := n.IP.Unmap()
-		if old, ok := t.known[ip]; ok && bytes.Equal(old, n.MAC) {
+		if !Usable(n.MAC) {
 			continue
 		}
-		t.known[ip] = slices.Clone(n.MAC)
-		changed = true
+		ip := n.IP.Unmap()
+		e := t.known[ip]
+		if e == nil {
+			e = &entry{}
+			t.known[ip] = e
+		}
+		if !bytes.Equal(e.latest, n.MAC) {
+			e.latest = slices.Clone(n.MAC)
+			changed = true
+		}
+		has := slices.ContainsFunc(e.macs, func(m net.HardwareAddr) bool { return bytes.Equal(m, n.MAC) })
+		if !has && len(e.macs) < maxPerHost {
+			e.macs = append(e.macs, slices.Clone(n.MAC))
+			changed = true
+		}
 	}
 	return changed
+}
+
+// Latest is the hardware address last seen for ip; nil if none.
+func (t *Table) Latest(ip netip.Addr) net.HardwareAddr {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if e := t.known[ip.Unmap()]; e != nil {
+		return e.latest
+	}
+	return nil
 }
 
 // All is every neighbour learned, sorted by address.
 func (t *Table) All() []boundary.Neighbour {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := make([]boundary.Neighbour, 0, len(t.known))
-	for ip, mac := range t.known {
-		out = append(out, boundary.Neighbour{IP: ip, MAC: mac})
+	var out []boundary.Neighbour
+	for ip, e := range t.known {
+		for _, mac := range e.macs {
+			out = append(out, boundary.Neighbour{IP: ip, MAC: mac})
+		}
 	}
-	slices.SortFunc(out, func(x, y boundary.Neighbour) int { return x.IP.Compare(y.IP) })
+	slices.SortStableFunc(out, func(x, y boundary.Neighbour) int { return x.IP.Compare(y.IP) })
 	return out
 }

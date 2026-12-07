@@ -5,6 +5,7 @@ package netplumb
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -16,19 +17,15 @@ import (
 
 	"github.com/mdlayher/arp"
 	"golang.org/x/sys/unix"
-
-	"github.com/chrom-ar/hkr-connector/internal/boundary"
 )
 
 // Plan is one toolbox's network.
 type Plan struct {
-	PID      int          // the toolbox's init, whose namespace is filled
-	Parent   string       // the host interface on the customer segment
-	Address  netip.Prefix // the toolbox's address on it, from PickAddress
-	Gateway  netip.Addr   // the segment's router; zero for none
-	Boundary boundary.Boundary
-	// DroppedMACs are the excluded hosts' hardware addresses known so far.
-	DroppedMACs []net.HardwareAddr
+	PID     int          // the toolbox's init, whose namespace is filled
+	Parent  string       // the host interface on the customer segment
+	Address netip.Prefix // the toolbox's address on it, from PickAddress
+	Gateway netip.Addr   // the segment's router; zero for none
+	Fence   Fence
 }
 
 const (
@@ -59,7 +56,7 @@ func Apply(ctx context.Context, p Plan) error {
 			return err
 		}
 	}
-	if err := run(ctx, []byte(Ruleset(p.Boundary, "eth0", p.DroppedMACs)), ns("nft", "-f", "-")...); err != nil {
+	if err := run(ctx, []byte(Ruleset(p.Fence, "eth0")), ns("nft", "-f", "-")...); err != nil {
 		return fmt.Errorf("installing the boundary: %w", err)
 	}
 	if err := run(ctx, []byte(HostRuleset()), "nft", "-f", "-"); err != nil {
@@ -89,9 +86,9 @@ func Apply(ctx context.Context, p Plan) error {
 	return nil
 }
 
-// Refence replaces the running toolbox's rules with b's.
-func Refence(ctx context.Context, pid int, b boundary.Boundary, dropped []net.HardwareAddr) error {
-	return run(ctx, []byte(Replacement(b, "eth0", dropped)), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-f", "-")
+// Refence replaces the running toolbox's rules with f's.
+func Refence(ctx context.Context, pid int, f Fence) error {
+	return run(ctx, []byte(Replacement(f, "eth0")), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-f", "-")
 }
 
 // UpdateHealth replaces damage control's rules in the toolbox of pid.
@@ -103,6 +100,21 @@ func UpdateHealth(ctx context.Context, pid int, halted, paced []netip.Addr, limi
 // not reach.
 func UpdateDroppedMACs(ctx context.Context, pid int, macs []net.HardwareAddr) error {
 	return run(ctx, []byte(DroppedMACsUpdate(macs)), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-f", "-")
+}
+
+// SegmentMAC is the hardware address of the toolbox's eth0.
+func SegmentMAC(ctx context.Context, pid int) (net.HardwareAddr, error) {
+	out, err := exec.CommandContext(ctx, "nsenter", "-t", strconv.Itoa(pid), "-n", "ip", "-j", "link", "show", "eth0").Output()
+	if err != nil {
+		return nil, err
+	}
+	var links []struct {
+		Address string `json:"address"`
+	}
+	if err := json.Unmarshal(out, &links); err != nil || len(links) != 1 {
+		return nil, fmt.Errorf("reading eth0's address: %q", out)
+	}
+	return net.ParseMAC(links[0].Address)
 }
 
 // Teardown removes the host end of the link and its fence; the rest goes

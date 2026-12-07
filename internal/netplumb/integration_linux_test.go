@@ -100,11 +100,14 @@ func lab(t *testing.T) (pid int) {
 		Parent:  "lan0",
 		Address: netip.MustParsePrefix("10.77.0.200/24"),
 		Gateway: netip.MustParseAddr(router),
-		Boundary: boundary.Boundary{
-			Segments: []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")},
-			Excluded: []netip.Prefix{netip.MustParsePrefix(excluded + "/32")},
+		Fence: Fence{
+			Boundary: boundary.Boundary{
+				Segments: []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")},
+				Excluded: []netip.Prefix{netip.MustParsePrefix(excluded + "/32")},
+			},
+			Protected: []netip.Addr{netip.MustParseAddr(router), netip.MustParseAddr(hostLAN)},
+			Dropped:   []net.HardwareAddr{macOf(t, "exc", "exc0")},
 		},
-		DroppedMACs: []net.HardwareAddr{macOf(t, "exc", "exc0")},
 	}
 	if err := Apply(context.Background(), plan); err != nil {
 		t.Fatal(err)
@@ -470,7 +473,7 @@ func TestARunningToolboxIsNarrowed(t *testing.T) {
 		Segments: []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")},
 		Excluded: []netip.Prefix{netip.MustParsePrefix(excluded + "/32"), netip.MustParsePrefix(target + "/32")},
 	}
-	if err := Refence(context.Background(), pid, narrowed, nil); err != nil {
+	if err := Refence(context.Background(), pid, Fence{Boundary: narrowed}); err != nil {
 		t.Fatal(err)
 	}
 	if toolbox(pid, "ping", "-c1", "-W1", target).Run() == nil {

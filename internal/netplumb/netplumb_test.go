@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,9 +18,13 @@ func (f fakeProber) Answers(_ context.Context, a netip.Addr) (bool, error) { ret
 
 func addr(s string) netip.Addr { return netip.MustParseAddr(s) }
 
+func not(taken ...netip.Addr) func(netip.Addr) bool {
+	return func(a netip.Addr) bool { return !slices.Contains(taken, a) }
+}
+
 func TestPicksFreeAddress(t *testing.T) {
 	seg := netip.MustParsePrefix("10.0.0.0/24")
-	got, err := PickAddress(context.Background(), seg, addr("10.0.0.23"), addr("10.0.0.1"), fakeProber{})
+	got, err := PickAddress(context.Background(), seg, not(addr("10.0.0.23"), addr("10.0.0.1")), fakeProber{})
 	if err != nil || got != addr("10.0.0.254") {
 		t.Fatalf("got %v %v, want the top of the segment", got, err)
 	}
@@ -28,7 +33,7 @@ func TestPicksFreeAddress(t *testing.T) {
 func TestSkipsAnsweringAddress(t *testing.T) {
 	seg := netip.MustParsePrefix("10.0.0.0/24")
 	taken := fakeProber{addr("10.0.0.254"): true, addr("10.0.0.253"): true}
-	got, err := PickAddress(context.Background(), seg, addr("10.0.0.23"), addr("10.0.0.1"), taken)
+	got, err := PickAddress(context.Background(), seg, not(addr("10.0.0.23"), addr("10.0.0.1")), taken)
 	if err != nil || got != addr("10.0.0.252") {
 		t.Fatalf("got %v %v: an address that answered ARP was not skipped", got, err)
 	}
@@ -36,7 +41,7 @@ func TestSkipsAnsweringAddress(t *testing.T) {
 
 func TestSkipsTheHostAndTheGateway(t *testing.T) {
 	seg := netip.MustParsePrefix("10.0.0.0/24")
-	got, _ := PickAddress(context.Background(), seg, addr("10.0.0.254"), addr("10.0.0.253"), fakeProber{})
+	got, _ := PickAddress(context.Background(), seg, not(addr("10.0.0.254"), addr("10.0.0.253")), fakeProber{})
 	if got != addr("10.0.0.252") {
 		t.Fatalf("got %v", got)
 	}
@@ -48,7 +53,7 @@ func TestGivesUpWithNoFreeAddress(t *testing.T) {
 	for a := addr("10.0.0.1"); seg.Contains(a); a = a.Next() {
 		all[a] = true
 	}
-	if _, err := PickAddress(context.Background(), seg, addr("10.0.0.23"), addr("10.0.0.1"), all); !errors.Is(err, ErrNoFreeAddress) {
+	if _, err := PickAddress(context.Background(), seg, not(addr("10.0.0.23"), addr("10.0.0.1")), all); !errors.Is(err, ErrNoFreeAddress) {
 		t.Fatalf("want ErrNoFreeAddress, got %v", err)
 	}
 }
@@ -58,7 +63,7 @@ func TestRulesetFencesTheBoundary(t *testing.T) {
 		Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("fd12::/64")},
 		Excluded: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/32")},
 	}
-	rules := Ruleset(b, "eth0", nil)
+	rules := Ruleset(Fence{Boundary: b}, "eth0")
 
 	for _, want := range []string{
 		"table inet hkr",
@@ -91,7 +96,7 @@ func TestRulesetFencesTheBoundary(t *testing.T) {
 
 func TestRulesetWithNoIPv6SegmentStillParsesAsEmptySets(t *testing.T) {
 	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
-	rules := Ruleset(b, "eth0", nil)
+	rules := Ruleset(Fence{Boundary: b}, "eth0")
 	if strings.Contains(rules, "elements = {  }") || strings.Contains(rules, "elements = { }") {
 		t.Fatalf("an empty element list nft refuses:\n%s", rules)
 	}
@@ -99,13 +104,14 @@ func TestRulesetWithNoIPv6SegmentStillParsesAsEmptySets(t *testing.T) {
 
 func TestTheLinkCarriesOnlyTheConnectorsPorts(t *testing.T) {
 	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
-	rules := Ruleset(b, "eth0", nil)
+	rules := Ruleset(Fence{Boundary: b}, "eth0")
 	for _, want := range []string{
 		`oifname "eth1" ip daddr 100.127.255.1 tcp dport 8787 accept`,
 		`oifname "eth1" log prefix "hkr-drop " group 77 drop`,
 		`oifname "eth0" ip daddr @boundary4 accept`,
 		`type filter hook egress device "eth1" priority 0; policy drop;`,
 		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,240,32 0x647fff01 @ll,288,16 8787 accept",
+		"@ll,96,16 0x0806 @ll,224,32 0x647fff02 @ll,304,32 0x647fff01 accept",
 	} {
 		if !strings.Contains(rules, want) {
 			t.Fatalf("ruleset lacks %q:\n%s", want, rules)
@@ -120,6 +126,7 @@ func TestTheHostAcceptsOnlyTheListenersFromTheLink(t *testing.T) {
 	rules := HostRuleset()
 	for _, want := range []string{
 		"table inet hkr_host",
+		`iifname != "hkr0" ip daddr 100.127.255.0/30 drop`,
 		`iifname "hkr0" tcp dport 8787 accept`,
 		`iifname "hkr0" ct state established,related accept`,
 		`iifname "hkr0" drop`,
@@ -146,7 +153,7 @@ func TestExcludedHostsAreRefusedByHardwareAddress(t *testing.T) {
 		Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("fd12::/64")},
 		Excluded: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/32"), netip.MustParsePrefix("fd12::9/128")},
 	}
-	rules := Ruleset(b, "eth0", []net.HardwareAddr{mac("aa:bb:cc:dd:ee:09"), mac("aa:bb:cc:dd:ee:0a")})
+	rules := Ruleset(Fence{Boundary: b, Dropped: []net.HardwareAddr{mac("aa:bb:cc:dd:ee:09"), mac("aa:bb:cc:dd:ee:0a")}}, "eth0")
 
 	for _, want := range []string{
 		"set excluded_mac {\n\t\ttype ether_addr;\n\t\telements = { aa:bb:cc:dd:ee:09, aa:bb:cc:dd:ee:0a }",
@@ -171,7 +178,7 @@ func TestExcludedHostsAreRefusedByHardwareAddress(t *testing.T) {
 
 func TestNoExclusionsMeansNoWatchAndAnEmptyMACSet(t *testing.T) {
 	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
-	rules := Ruleset(b, "eth0", nil)
+	rules := Ruleset(Fence{Boundary: b}, "eth0")
 
 	if !strings.Contains(rules, "set excluded_mac {\n\t\ttype ether_addr;\n\t}") {
 		t.Fatalf("no empty MAC set:\n%s", rules)
@@ -194,8 +201,8 @@ func TestDroppedMACsUpdateReplacesTheSet(t *testing.T) {
 
 func TestReplacementDeletesThenInstallsInOneTransaction(t *testing.T) {
 	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
-	got := Replacement(b, "eth0", nil)
-	want := "table inet hkr {}\ndelete table inet hkr\ntable netdev hkr_l2 {}\ndelete table netdev hkr_l2\n" + Ruleset(b, "eth0", nil)
+	got := Replacement(Fence{Boundary: b}, "eth0")
+	want := "table inet hkr {}\ndelete table inet hkr\ntable netdev hkr_l2 {}\ndelete table netdev hkr_l2\n" + Ruleset(Fence{Boundary: b}, "eth0")
 	if got != want {
 		t.Fatalf("got:\n%s", got)
 	}
@@ -203,7 +210,7 @@ func TestReplacementDeletesThenInstallsInOneTransaction(t *testing.T) {
 
 func TestDamageControlComesFirstAndIsSampled(t *testing.T) {
 	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
-	rules := Ruleset(b, "eth0", nil)
+	rules := Ruleset(Fence{Boundary: b}, "eth0")
 	for _, want := range []string{
 		"chain health {\n\t}",
 		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x12 == 0x02 limit rate 200/second log group 80",
@@ -235,9 +242,50 @@ func TestHealthUpdateHaltsAndPaces(t *testing.T) {
 
 func TestNothingButTheHTTPListenerIsReachable(t *testing.T) {
 	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
-	for name, rules := range map[string]string{"toolbox": Ruleset(b, "eth0", nil), "host": HostRuleset()} {
+	for name, rules := range map[string]string{"toolbox": Ruleset(Fence{Boundary: b}, "eth0"), "host": HostRuleset()} {
 		if strings.Contains(rules, "8788") {
 			t.Fatalf("%s rules still open the old CONNECT port:\n%s", name, rules)
 		}
+	}
+}
+
+func TestNestedPrefixesAreMergedForNft(t *testing.T) {
+	got := outermost([]netip.Prefix{
+		netip.MustParsePrefix("10.0.0.9/32"), netip.MustParsePrefix("10.0.0.0/24"),
+		netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("fd12::9/128"), netip.MustParsePrefix("10.0.1.0/24"),
+	})
+	want := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("10.0.1.0/24"), netip.MustParsePrefix("fd12::9/128")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestProtectedAddressesAreNeitherSentFromNorClaimed(t *testing.T) {
+	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
+	rules := Ruleset(Fence{Boundary: b, Protected: []netip.Addr{addr("10.0.0.1"), addr("fe80::1%eth0")}}, "eth0")
+	for _, want := range []string{
+		`@ll,96,16 0x0800 @ll,208,32 { 0x0a000001-0x0a000001 } log prefix "hkr-l2 " group 77 drop`,
+		`@ll,96,16 0x0806 @ll,224,32 { 0x0a000001-0x0a000001 } log prefix "hkr-l2 " group 77 drop`,
+		`@ll,96,16 0x86dd @ll,176,128 { 0xfe800000000000000000000000000001-0xfe800000000000000000000000000001 } log prefix "hkr-l2 " group 77 drop`,
+		`@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 136 @ll,496,128 { 0xfe800000000000000000000000000001-0xfe800000000000000000000000000001 }`,
+		`@ll,96,16 0x0800 @ll,208,32 != { 0x00000000-0x00000000, 0x0a000000-0x0a0000ff }`,
+		`@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 { 134, 137 }`,
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("ruleset lacks %q:\n%s", want, rules)
+		}
+	}
+	egress := rules[strings.Index(rules, "chain egress"):]
+	if strings.Index(egress, "@ll,208,32 != {") > strings.Index(egress, "{ 0x0806, 0x88cc } counter log group 79 accept") {
+		t.Fatal("sources are checked after ARP and LLDP are accepted")
+	}
+}
+
+func TestPickAddressSkipsWhatIsNotUsable(t *testing.T) {
+	seg := netip.MustParsePrefix("10.0.0.0/24")
+	excluded := netip.MustParsePrefix("10.0.0.248/29")
+	got, _ := PickAddress(context.Background(), seg, func(a netip.Addr) bool { return !excluded.Contains(a) }, fakeProber{})
+	if got != addr("10.0.0.247") {
+		t.Fatalf("got %v, an excluded address", got)
 	}
 }

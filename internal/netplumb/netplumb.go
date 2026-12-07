@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/chrom-ar/hkr-connector/internal/boundary"
@@ -52,14 +53,15 @@ type Prober interface {
 	Answers(ctx context.Context, a netip.Addr) (bool, error)
 }
 
-// PickAddress walks the segment down from its top, skipping the host's own
-// address and the gateway, and takes the first one nothing answers for.
-func PickAddress(ctx context.Context, seg netip.Prefix, host, gateway netip.Addr, p Prober) (netip.Addr, error) {
+// PickAddress walks the segment down from its top, skipping what is not
+// usable (the host's own address, the gateway, what is excluded), and takes
+// the first one nothing answers for.
+func PickAddress(ctx context.Context, seg netip.Prefix, usable func(netip.Addr) bool, p Prober) (netip.Addr, error) {
 	last := lastAddr(seg)
 	tried := 0
 	// The top address of an IPv4 segment is its broadcast.
 	for a := last.Prev(); seg.Contains(a) && a != seg.Addr() && tried < Candidates; a = a.Prev() {
-		if a == host || a == gateway {
+		if !usable(a) {
 			continue
 		}
 		tried++
@@ -88,25 +90,22 @@ func lastAddr(p netip.Prefix) netip.Addr {
 	return a
 }
 
+// Fence is what a toolbox's rules enforce.
+type Fence struct {
+	Boundary boundary.Boundary
+	// Protected are the gateway's and the connector host's addresses: the
+	// toolbox may not send from them, nor claim them.
+	Protected []netip.Addr
+	// Dropped are the excluded hosts' hardware addresses known so far;
+	// later ones arrive with DroppedMACsUpdate.
+	Dropped []net.HardwareAddr
+}
+
 // Ruleset is the nftables text installed in the toolbox's namespace.
-// dropped are the excluded hosts' hardware addresses known so far; later
-// ones arrive with DroppedMACsUpdate.
-func Ruleset(b boundary.Boundary, segmentDev string, dropped []net.HardwareAddr) string {
-	var v4, v6, x4, x6 []netip.Prefix
-	for _, s := range b.Segments {
-		if s.Addr().Is4() {
-			v4 = append(v4, s)
-		} else {
-			v6 = append(v6, s)
-		}
-	}
-	for _, e := range b.Excluded {
-		if e.Addr().Is4() {
-			x4 = append(x4, e)
-		} else {
-			x6 = append(x6, e)
-		}
-	}
+func Ruleset(f Fence, segmentDev string) string {
+	b, dropped := f.Boundary, f.Dropped
+	v4, v6 := byFamily(b.Segments)
+	x4, x6 := byFamily(b.Excluded)
 
 	var r strings.Builder
 	sets := func() {
@@ -151,16 +150,10 @@ func Ruleset(b boundary.Boundary, segmentDev string, dropped []net.HardwareAddr)
 	fmt.Fprintf(&r, "\t\t@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x12 == 0x02 limit rate %d/second log group %d\n", sampleRate, HealthGroup)
 	fmt.Fprintf(&r, "\t\t@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 1 @ll,272,8 8 limit rate %d/second log group %d\n", sampleRate, HealthGroup)
 	// An excluded host is refused by hardware address too, which reaches it
-	// at addresses no exclusion names (IPv6 link-local), and the toolbox may
-	// not claim an excluded address or MAC in ARP or neighbour discovery.
+	// at addresses no exclusion names (IPv6 link-local).
 	fmt.Fprintf(&r, "\t\tether daddr @%s log prefix \"hkr-l2 \" group %d drop\n", macSetName, LogGroup)
 	fmt.Fprintf(&r, "\t\tether saddr @%s log prefix \"hkr-l2 \" group %d drop\n", macSetName, LogGroup)
-	if len(x4) > 0 {
-		fmt.Fprintf(&r, "\t\t@ll,96,16 0x0806 @ll,224,32 { %s } log prefix \"hkr-l2 \" group %d drop\n", ranges(x4), LogGroup)
-	}
-	if len(x6) > 0 {
-		fmt.Fprintf(&r, "\t\t@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 136 @ll,496,128 { %s } log prefix \"hkr-l2 \" group %d drop\n", ranges(x6), LogGroup)
-	}
+	r.WriteString(spoofingRules(f))
 	fmt.Fprintf(&r, "\t\t@ll,96,16 { 0x0806, 0x88cc } counter log group %d accept\n", L2Group)
 	v4allow := append(append([]netip.Prefix{}, v4...), multicast4...)
 	v6allow := append(append([]netip.Prefix{}, v6...), multicast6...)
@@ -174,15 +167,80 @@ func Ruleset(b boundary.Boundary, segmentDev string, dropped []net.HardwareAddr)
 	fmt.Fprintf(&r, "\t\t@ll,96,16 0x86dd @ll,304,128 { %s } accept\n", ranges(v6allow))
 	fmt.Fprintf(&r, "\t\tcounter log prefix \"hkr-l2 \" group %d drop\n\t}\n", LogGroup)
 	r.WriteString(ingressChain(segmentDev, x4, x6))
-	// The link to the connector carries ARP and TCP to its listener,
-	// nothing else, whatever socket sent it: options-free IPv4 (0x45),
+	// The link to the connector carries ARP between its two addresses and
+	// TCP to its listener, nothing else, whatever socket sent it: so the
+	// toolbox can neither poison nor fill the host's neighbour table.
+	// Options-free IPv4 (0x45),
 	// protocol 6, to 100.127.255.1, destination port 8787.
 	fmt.Fprintf(&r, "\tchain link_egress {\n"+
 		"\t\ttype filter hook egress device \"eth1\" priority 0; policy drop;\n"+
-		"\t\t@ll,96,16 0x0806 accept\n"+
+		"\t\t@ll,96,16 0x0806 @ll,224,32 0x647fff02 @ll,304,32 0x647fff01 accept\n"+
 		"\t\t@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,240,32 0x647fff01 @ll,288,16 8787 accept\n"+
 		"\t\tcounter log prefix \"hkr-link \" group %d drop\n\t}\n}\n", LogGroup)
 	return r.String()
+}
+
+// spoofingRules keep the toolbox from passing for a host it may not be: it
+// sends only from in-scope addresses, claims no excluded or protected
+// address in ARP or neighbour discovery, offers itself as no router or DHCP
+// server, and uses no header option that would move what the rules read
+// at fixed offsets, except those IGMP and MLD need.
+func spoofingRules(f Fence) string {
+	v4, v6 := byFamily(f.Boundary.Segments)
+	x4, x6 := byFamily(f.Boundary.Excluded)
+	p4, p6 := byFamily(hostPrefixes(f.Protected))
+	never4, never6 := append(x4, p4...), append(x6, p6...)
+	from4 := append(v4, netip.MustParsePrefix("0.0.0.0/32"))
+	from6 := append(v6, netip.MustParsePrefix("fe80::/10"), netip.MustParsePrefix("::/128"))
+
+	const ip4, ip6 = "@ll,96,16 0x0800", "@ll,96,16 0x86dd"
+	rules := []string{
+		ip4 + " @ll,112,8 != { 0x45, 0x46 }",
+		ip4 + " @ll,112,8 0x46 @ll,184,8 != 2",
+		ip6 + " @ll,160,8 { 43, 60 }",
+		ip6 + " @ll,160,8 0 @ll,432,16 != 0x3a00",
+		ip6 + " @ll,160,8 0 @ll,496,8 != { 131, 132, 143 }",
+		ip4 + " @ll,184,8 17 @ll,272,16 67",
+		ip6 + " @ll,160,8 17 @ll,432,16 547",
+		ip6 + " @ll,160,8 58 @ll,432,8 { 134, 137 }",
+		ip4 + " @ll,208,32 != { " + ranges(from4) + " }",
+		ip6 + " @ll,176,128 != { " + ranges(from6) + " }",
+	}
+	if len(never4) > 0 {
+		rules = append(rules,
+			ip4+" @ll,208,32 { "+ranges(never4)+" }",
+			"@ll,96,16 0x0806 @ll,224,32 { "+ranges(never4)+" }")
+	}
+	if len(never6) > 0 {
+		rules = append(rules,
+			ip6+" @ll,176,128 { "+ranges(never6)+" }",
+			ip6+" @ll,160,8 58 @ll,432,8 136 @ll,496,128 { "+ranges(never6)+" }")
+	}
+	var r strings.Builder
+	for _, rule := range rules {
+		fmt.Fprintf(&r, "\t\t%s log prefix \"hkr-l2 \" group %d drop\n", rule, LogGroup)
+	}
+	return r.String()
+}
+
+func byFamily(prefixes []netip.Prefix) (v4, v6 []netip.Prefix) {
+	for _, p := range prefixes {
+		if p.Addr().Is4() {
+			v4 = append(v4, p)
+		} else {
+			v6 = append(v6, p)
+		}
+	}
+	return v4, v6
+}
+
+func hostPrefixes(addrs []netip.Addr) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(addrs))
+	for _, a := range addrs {
+		a = a.Unmap().WithZone("")
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out
 }
 
 const macSetName = "excluded_mac"
@@ -228,10 +286,10 @@ func ingressChain(segmentDev string, x4, x6 []netip.Prefix) string {
 // Replacement swaps a running toolbox's rules for a new boundary in one
 // transaction: the empty declarations make each delete valid, and nothing
 // goes unfenced between the old tables and the new ones.
-func Replacement(b boundary.Boundary, segmentDev string, dropped []net.HardwareAddr) string {
+func Replacement(f Fence, segmentDev string) string {
 	return "table inet hkr {}\ndelete table inet hkr\n" +
 		"table netdev hkr_l2 {}\ndelete table netdev hkr_l2\n" +
-		Ruleset(b, segmentDev, dropped)
+		Ruleset(f, segmentDev)
 }
 
 // HealthUpdate replaces damage control's rules in one transaction: halted
@@ -268,12 +326,14 @@ func DroppedMACsUpdate(macs []net.HardwareAddr) string {
 }
 
 // HostRuleset fences the host end of the link: from the toolbox, only the
-// connector's listeners, and nothing is forwarded either way. The host's own
+// connector's listeners; to the link's addresses, only the toolbox; and
+// nothing is forwarded either way. The host's own
 // services and its other networks stay out of reach.
 func HostRuleset() string {
 	return `table inet hkr_host {
 	chain input {
 		type filter hook input priority -10; policy accept;
+		iifname != "hkr0" ip daddr 100.127.255.0/30 drop
 		iifname "hkr0" tcp dport 8787 accept
 		iifname "hkr0" ct state established,related accept
 		iifname "hkr0" drop
@@ -298,8 +358,31 @@ var (
 	multicast6 = []netip.Prefix{netip.MustParsePrefix("fe80::/10"), netip.MustParsePrefix("ff02::/16")}
 )
 
+// outermost drops the prefixes another one contains, since nft refuses
+// overlapping intervals in a set.
+func outermost(prefixes []netip.Prefix) []netip.Prefix {
+	sorted := make([]netip.Prefix, len(prefixes))
+	for i, p := range prefixes {
+		sorted[i] = p.Masked()
+	}
+	slices.SortFunc(sorted, func(x, y netip.Prefix) int {
+		if c := x.Addr().Compare(y.Addr()); c != 0 {
+			return c
+		}
+		return x.Bits() - y.Bits()
+	})
+	var out []netip.Prefix
+	for _, p := range sorted {
+		if len(out) == 0 || !out[len(out)-1].Contains(p.Addr()) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // ranges writes prefixes as integer ranges, for raw payload matches.
 func ranges(prefixes []netip.Prefix) string {
+	prefixes = outermost(prefixes)
 	parts := make([]string, len(prefixes))
 	for i, p := range prefixes {
 		parts[i] = "0x" + hexOf(p.Masked().Addr()) + "-0x" + hexOf(lastAddr(p))
@@ -318,6 +401,7 @@ func hexOf(a netip.Addr) string {
 }
 
 func set(name, typ string, prefixes []netip.Prefix) string {
+	prefixes = outermost(prefixes)
 	s := fmt.Sprintf("\tset %s {\n\t\ttype %s; flags interval;\n", name, typ)
 	if len(prefixes) > 0 {
 		parts := make([]string, len(prefixes))

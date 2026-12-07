@@ -335,7 +335,7 @@ func TestTheFenceAppliesToABundledToolbox(t *testing.T) {
 	_ = run(ctx, "ip", "link", "set", "lanb0", "up")
 	plan := netplumb.Plan{
 		PID: pid, Parent: "lanb0", Address: netip.MustParsePrefix("10.88.0.200/24"),
-		Boundary: boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.88.0.0/24")}},
+		Fence: netplumb.Fence{Boundary: boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.88.0.0/24")}}},
 	}
 	if err := netplumb.Apply(ctx, plan); err != nil {
 		t.Fatal(err)

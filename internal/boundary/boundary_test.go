@@ -105,7 +105,7 @@ func TestExcludedHostsAreOnlyThoseInsideAnExclusion(t *testing.T) {
 		n("10.0.0.10", "aa:00:00:00:00:10"),
 	}
 
-	got := b.ExcludedHosts(seen, netip.Addr{})
+	got := b.ExcludedHosts(seen, nil)
 	want := []ExcludedHost{
 		{Neighbour: n("10.0.0.9", "aa:00:00:00:00:09")},
 		{Neighbour: n("10.0.0.10", "aa:00:00:00:00:10")},
@@ -115,9 +115,11 @@ func TestExcludedHostsAreOnlyThoseInsideAnExclusion(t *testing.T) {
 	}
 }
 
-// A router answering for an excluded address (proxy ARP) must not be cut
-// off at L2: everything routed through it is in scope.
-func TestAMACSharedWithScopeOrTheGatewayIsNotDropped(t *testing.T) {
+// The gateway answering for an excluded address (proxy ARP) must not be cut
+// off at L2: everything routed through it is in scope. Any other MAC that
+// answers for an excluded address is refused, even one that also answers
+// for an in-scope address: a single forged ARP packet can claim that.
+func TestOnlyTheGatewaysMACIsShared(t *testing.T) {
 	b := Discover(ifaces(), []netip.Prefix{p("10.0.0.8/29")})
 	seen := []Neighbour{
 		n("10.0.0.1", "aa:00:00:00:00:01"),
@@ -125,18 +127,17 @@ func TestAMACSharedWithScopeOrTheGatewayIsNotDropped(t *testing.T) {
 		n("10.0.0.10", "aa:00:00:00:00:10"),
 		n("10.0.0.20", "aa:00:00:00:00:11"),
 		n("10.0.0.11", "aa:00:00:00:00:11"),
-		n("10.0.0.12", "aa:00:00:00:00:12"),
 	}
 
-	hosts := b.ExcludedHosts(seen, netip.MustParseAddr("10.0.0.12"))
+	hosts := b.ExcludedHosts(seen, mac("aa:00:00:00:00:01"))
 	shared := map[string]bool{}
 	for _, h := range hosts {
 		shared[h.IP.String()] = h.Shared
 	}
-	if !reflect.DeepEqual(shared, map[string]bool{"10.0.0.9": true, "10.0.0.10": false, "10.0.0.11": true, "10.0.0.12": true}) {
+	if !reflect.DeepEqual(shared, map[string]bool{"10.0.0.9": true, "10.0.0.10": false, "10.0.0.11": false}) {
 		t.Fatalf("shared %v", shared)
 	}
-	if got := DroppedMACs(hosts); !reflect.DeepEqual(got, []net.HardwareAddr{mac("aa:00:00:00:00:10")}) {
+	if got := DroppedMACs(hosts); !reflect.DeepEqual(got, []net.HardwareAddr{mac("aa:00:00:00:00:10"), mac("aa:00:00:00:00:11")}) {
 		t.Fatalf("dropped %v", got)
 	}
 }

@@ -41,7 +41,9 @@ type exclusions struct {
 	client  *tunnel.Client
 
 	mu       sync.Mutex
-	pid      int // the plumbed toolbox; 0 for none
+	pid      int              // the plumbed toolbox; 0 for none
+	self     net.HardwareAddr // its eth0
+	held     []net.HardwareAddr
 	reported map[string]any
 	cancel   context.CancelFunc
 
@@ -51,6 +53,9 @@ type exclusions struct {
 	// refenced runs after the whole fence was replaced, for the rules
 	// others keep in it.
 	refenced func(context.Context)
+	// unfenced stops the toolbox when its fence could not be updated: it
+	// may not go on under rules the customer has narrowed.
+	unfenced func(context.Context)
 }
 
 func newExclusions(sc *scope.Scope, ifaces []string, gateway netip.Addr, client *tunnel.Client) *exclusions {
@@ -58,12 +63,28 @@ func newExclusions(sc *scope.Scope, ifaces []string, gateway netip.Addr, client 
 }
 
 func (e *exclusions) hosts() []boundary.ExcludedHost {
-	return e.scope.Enforced().ExcludedHosts(e.table.All(), e.gateway)
+	var gatewayMAC net.HardwareAddr
+	if e.gateway.IsValid() {
+		gatewayMAC = e.table.Latest(e.gateway)
+	}
+	return e.scope.Enforced().ExcludedHosts(e.table.All(), gatewayMAC)
 }
 
-// Dropped is what the toolbox's L2 fence refuses.
+// Dropped is what the toolbox's L2 fence refuses; while a toolbox runs, it
+// only grows.
 func (e *exclusions) Dropped() []net.HardwareAddr {
-	return boundary.DroppedMACs(e.hosts())
+	now := boundary.DroppedMACs(e.hosts())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pid == 0 {
+		return now
+	}
+	e.held = stillDropped(e.held, now, e.self)
+	return e.held
+}
+
+func (e *exclusions) fence(ctx context.Context) netplumb.Fence {
+	return netplumb.Fence{Boundary: e.scope.Enforced(), Protected: protected(ctx), Dropped: e.Dropped()}
 }
 
 // Reason is why the fence refused a packet, as HKr shows it.
@@ -117,42 +138,49 @@ func (e *exclusions) learn(ctx context.Context, found ...boundary.Neighbour) {
 // refence reinstalls the running toolbox's whole fence for the enforced
 // scope.
 func (e *exclusions) refence(ctx context.Context) {
-	e.applying.Lock()
-	defer e.applying.Unlock()
-	e.mu.Lock()
-	pid := e.pid
-	e.mu.Unlock()
-	if pid == 0 {
-		return
-	}
-	if err := netplumb.Refence(ctx, pid, e.scope.Enforced(), e.Dropped()); err != nil {
-		slog.Error("could not narrow the running scan to the new exclusions", "error", err)
-		return
-	}
-	if e.refenced != nil {
+	done := e.update(ctx, "replace the fence", func(ctx context.Context, pid int) error {
+		return netplumb.Refence(ctx, pid, e.fence(ctx))
+	})
+	if done && e.refenced != nil {
 		e.refenced(ctx)
 	}
 }
 
 // apply puts the current set in the running toolbox's fence.
 func (e *exclusions) apply(ctx context.Context) {
+	_ = e.update(ctx, "refuse an excluded host's hardware address", func(ctx context.Context, pid int) error {
+		return netplumb.UpdateDroppedMACs(ctx, pid, e.Dropped())
+	})
+}
+
+// update changes the running toolbox's fence, or stops the toolbox. It
+// reports whether the change is in.
+func (e *exclusions) update(ctx context.Context, what string, change func(context.Context, int) error) bool {
 	e.applying.Lock()
 	defer e.applying.Unlock()
 	e.mu.Lock()
 	pid := e.pid
 	e.mu.Unlock()
 	if pid == 0 {
-		return
+		return false
 	}
-	if err := netplumb.UpdateDroppedMACs(ctx, pid, e.Dropped()); err != nil {
-		slog.Error("could not refuse an excluded host's hardware address", "error", err)
+	err := tryThrice(ctx, time.Second, func(ctx context.Context) error { return change(ctx, pid) })
+	if err == nil {
+		return true
 	}
+	if ctx.Err() == nil {
+		slog.Error("could not "+what+"; stopping the toolbox", "error", err)
+		if e.unfenced != nil {
+			e.unfenced(context.WithoutCancel(ctx))
+		}
+	}
+	return false
 }
 
 // refresh reads the host's neighbour table and, when due, probes the small
 // exclusions.
 func (e *exclusions) refresh(ctx context.Context, probe bool) {
-	if found, err := neighbours.HostTable(ctx); err == nil {
+	if found, err := neighbours.HostTable(ctx, e.scope.Enforced().Interfaces); err == nil {
 		e.learn(ctx, found...)
 	} else {
 		slog.Warn("could not read the neighbour table", "error", err)
@@ -220,8 +248,12 @@ func (e *exclusions) loop(ctx context.Context) {
 func (e *exclusions) watch(ctx context.Context, pid int) {
 	e.stop()
 	wctx, cancel := context.WithCancel(ctx)
+	self, err := netplumb.SegmentMAC(ctx, pid)
+	if err != nil {
+		slog.Warn("could not read the toolbox's hardware address", "error", err)
+	}
 	e.mu.Lock()
-	e.pid, e.cancel = pid, cancel
+	e.pid, e.self, e.held, e.cancel = pid, self, nil, cancel
 	e.mu.Unlock()
 	// Anything learned, or narrowed, since the toolbox was plumbed.
 	e.refence(wctx)
@@ -240,5 +272,5 @@ func (e *exclusions) stop() {
 		e.cancel()
 		e.cancel = nil
 	}
-	e.pid = 0
+	e.pid, e.self, e.held = 0, nil, nil
 }

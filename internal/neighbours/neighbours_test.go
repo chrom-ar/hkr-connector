@@ -25,9 +25,10 @@ func TestParsesTheNeighbourTable(t *testing.T) {
 	out := []byte(`[
 		{"dst":"10.0.0.1","dev":"eth0","lladdr":"aa:bb:cc:dd:ee:01","state":["REACHABLE"]},
 		{"dst":"10.0.0.7","dev":"eth0","state":["FAILED"]},
-		{"dst":"fe80::1","dev":"eth0","lladdr":"aa:bb:cc:dd:ee:02","router":null,"state":["STALE"]}
+		{"dst":"fe80::1","dev":"eth0","lladdr":"aa:bb:cc:dd:ee:02","router":null,"state":["STALE"]},
+		{"dst":"10.0.0.77","dev":"hkr0","lladdr":"aa:bb:cc:dd:ee:09","state":["STALE"]}
 	]`)
-	got, err := ParseIPNeigh(out)
+	got, err := ParseIPNeigh(out, []string{"eth0"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +73,7 @@ func TestParseSeenNeedsAHardwareAddress(t *testing.T) {
 	}
 }
 
-func TestProbesOnlySmallIPv4ExclusionsInsideASegment(t *testing.T) {
+func TestProbesOnlySmallExclusionsInsideASegment(t *testing.T) {
 	b := boundary.Boundary{
 		Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24"), netip.MustParsePrefix("fd12::/64")},
 		Excluded: []netip.Prefix{
@@ -85,15 +86,16 @@ func TestProbesOnlySmallIPv4ExclusionsInsideASegment(t *testing.T) {
 	want := []netip.Addr{
 		netip.MustParseAddr("10.0.0.8"), netip.MustParseAddr("10.0.0.9"),
 		netip.MustParseAddr("10.0.0.10"), netip.MustParseAddr("10.0.0.11"),
+		netip.MustParseAddr("fd12::9"),
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v", got)
 	}
 
-	b.Excluded = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16")}
-	b.Segments = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16")}
+	b.Excluded = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16"), netip.MustParsePrefix("fd12::/112")}
+	b.Segments = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16"), netip.MustParsePrefix("fd12::/64")}
 	if got := ProbeTargets(b); len(got) != 0 {
-		t.Fatalf("a /16 exclusion was probed: %d addresses", len(got))
+		t.Fatalf("a /16 or /112 exclusion was probed: %d addresses", len(got))
 	}
 }
 
@@ -108,7 +110,50 @@ func TestTableReportsOnlyChanges(t *testing.T) {
 	if !tb.Learn(n("10.0.0.9", "aa:bb:cc:dd:ee:10")) {
 		t.Fatal("a new hardware address was no change")
 	}
-	if got := tb.All(); !reflect.DeepEqual(got, []boundary.Neighbour{n("10.0.0.9", "aa:bb:cc:dd:ee:10")}) {
+}
+
+// A forged frame claiming an excluded address must not replace the real
+// device's hardware address: every one seen is kept.
+func TestTableKeepsEveryHardwareAddressSeen(t *testing.T) {
+	tb := NewTable()
+	tb.Learn(n("10.0.0.9", "aa:bb:cc:dd:ee:09"), n("10.0.0.9", "aa:bb:cc:dd:ee:10"))
+	want := []boundary.Neighbour{n("10.0.0.9", "aa:bb:cc:dd:ee:09"), n("10.0.0.9", "aa:bb:cc:dd:ee:10")}
+	if got := tb.All(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v", got)
+	}
+	if got := tb.Latest(netip.MustParseAddr("10.0.0.9")); got.String() != "aa:bb:cc:dd:ee:10" {
+		t.Fatalf("latest %v", got)
+	}
+	if !tb.Learn(n("10.0.0.9", "aa:bb:cc:dd:ee:09")) {
+		t.Fatal("the latest changing back was no change")
+	}
+}
+
+func TestTableKeepsTheFirstFewAddressesOfAHost(t *testing.T) {
+	tb := NewTable()
+	for i := range 20 {
+		tb.Learn(boundary.Neighbour{IP: netip.MustParseAddr("10.0.0.9"), MAC: net.HardwareAddr{2, 0, 0, 0, 0, byte(i)}})
+	}
+	got := tb.All()
+	if len(got) != maxPerHost || got[0].MAC.String() != "02:00:00:00:00:00" {
+		t.Fatalf("kept %v", got)
+	}
+}
+
+// Nothing the fence could not use, or would turn against the test, is
+// learned: a broadcast or group address would refuse all broadcast.
+func TestTableRefusesUnusableHardwareAddresses(t *testing.T) {
+	tb := NewTable()
+	ip := netip.MustParseAddr("10.0.0.9")
+	for _, m := range []net.HardwareAddr{
+		mac("ff:ff:ff:ff:ff:ff"), mac("01:00:5e:00:00:01"), mac("00:00:00:00:00:00"),
+		{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x09, 0, 0}, {0xaa},
+	} {
+		if tb.Learn(boundary.Neighbour{IP: ip, MAC: m}) {
+			t.Errorf("learned %v", m)
+		}
+	}
+	if len(tb.All()) != 0 {
+		t.Fatalf("kept %v", tb.All())
 	}
 }

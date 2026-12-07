@@ -14,9 +14,10 @@ type Neighbour struct {
 }
 
 // ExcludedHost is a neighbour inside an exclusion. Its MAC is dropped at L2
-// unless Shared: the same MAC also answers for an address in scope or for the
-// gateway (a router, proxy ARP), so dropping it would cut off what the
-// customer did put in scope. A shared host is still refused by address.
+// unless Shared: it is the gateway's (proxy ARP, or the gateway excluded),
+// so dropping it would cut off what the customer did put in scope. A shared
+// host is still refused by address. No other MAC counts as shared, since one
+// forged ARP packet could tie it to an in-scope address.
 type ExcludedHost struct {
 	Neighbour
 	Shared bool
@@ -24,17 +25,11 @@ type ExcludedHost struct {
 
 // ExcludedHosts picks, from what the connector has seen, the hosts inside an
 // exclusion, sorted by address.
-func (b Boundary) ExcludedHosts(seen []Neighbour, gateway netip.Addr) []ExcludedHost {
-	inScope := map[string]bool{}
-	for _, n := range seen {
-		if b.Allows(n.IP) || n.IP == gateway {
-			inScope[n.MAC.String()] = true
-		}
-	}
+func (b Boundary) ExcludedHosts(seen []Neighbour, gatewayMAC net.HardwareAddr) []ExcludedHost {
 	var out []ExcludedHost
 	for _, n := range seen {
 		if b.Excludes(n.IP) {
-			out = append(out, ExcludedHost{n, inScope[n.MAC.String()] || n.IP == gateway})
+			out = append(out, ExcludedHost{n, gatewayMAC != nil && bytes.Equal(n.MAC, gatewayMAC)})
 		}
 	}
 	slices.SortFunc(out, func(x, y ExcludedHost) int {

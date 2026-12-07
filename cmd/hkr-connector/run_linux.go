@@ -13,6 +13,7 @@ import (
 	osexec "os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -93,6 +94,13 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 			ex.ReportNow()
 		}
 	}
+	ex.unfenced = func(ctx context.Context) {
+		runID := a.RunID()
+		a.End(ctx)
+		if s := client.Session(); s != nil {
+			_ = s.Send(frame.Header{"t": "toolbox_stopped", "run_id": runID, "reason": "fence_update_failed"}, nil)
+		}
+	}
 	client.Handler = handler{agent: a, damage: dmg}
 	client.OnReady = func(s *tunnel.Session) {
 		ex.Report(s)
@@ -155,7 +163,7 @@ type plumber struct {
 
 // gateway is the router of the toolbox's segment; zero for none.
 func (p *plumber) gateway(ctx context.Context) netip.Addr {
-	_, _, seg, err := p.uplink()
+	_, seg, err := p.uplink()
 	if err != nil {
 		return netip.Addr{}
 	}
@@ -163,17 +171,20 @@ func (p *plumber) gateway(ctx context.Context) netip.Addr {
 }
 
 func (p *plumber) Plumb(ctx context.Context, pid int) (netip.Prefix, error) {
-	parent, host, seg, err := p.uplink()
+	parent, seg, err := p.uplink()
 	if err != nil {
 		return netip.Prefix{}, err
 	}
 	gw := defaultGateway(ctx, seg)
-	addr, err := netplumb.PickAddress(ctx, seg, host, gw, netplumb.ARP{Iface: parent})
+	fence := netplumb.Fence{Boundary: p.scope.BeginRun(), Protected: protected(ctx), Dropped: p.dropped()}
+	usable := func(a netip.Addr) bool { return fence.Boundary.Allows(a) && !slices.Contains(fence.Protected, a) }
+	addr, err := netplumb.PickAddress(ctx, seg, usable, netplumb.ARP{Iface: parent})
 	if err != nil {
+		p.scope.EndRun()
 		return netip.Prefix{}, err
 	}
 	prefix := netip.PrefixFrom(addr, seg.Bits())
-	plan := netplumb.Plan{PID: pid, Parent: parent, Address: prefix, Gateway: gw, Boundary: p.scope.BeginRun(), DroppedMACs: p.dropped()}
+	plan := netplumb.Plan{PID: pid, Parent: parent, Address: prefix, Gateway: gw, Fence: fence}
 	if err := netplumb.Apply(ctx, plan); err != nil {
 		p.scope.EndRun()
 		return netip.Prefix{}, err
@@ -183,38 +194,73 @@ func (p *plumber) Plumb(ctx context.Context, pid int) (netip.Prefix, error) {
 
 func (p *plumber) Unplumb(ctx context.Context) { _ = netplumb.Teardown(ctx) }
 
-func (p *plumber) uplink() (string, netip.Addr, netip.Prefix, error) {
+func (p *plumber) uplink() (string, netip.Prefix, error) {
 	ifaces, err := boundary.Host(p.ifaces)
 	if err != nil {
-		return "", netip.Addr{}, netip.Prefix{}, err
+		return "", netip.Prefix{}, err
 	}
 	for _, i := range ifaces {
 		for _, a := range i.Addrs {
 			for _, s := range p.scope.Next().Segments {
 				if s.Addr().Is4() && s == a.Masked() {
-					return i.Name, a.Addr(), s, nil
+					return i.Name, s, nil
 				}
 			}
 		}
 	}
-	return "", netip.Addr{}, netip.Prefix{}, errors.New("no IPv4 segment to attach the toolbox to")
+	return "", netip.Prefix{}, errors.New("no IPv4 segment to attach the toolbox to")
 }
 
 // defaultGateway is the host's default route, when it lies on seg.
 func defaultGateway(ctx context.Context, seg netip.Prefix) netip.Addr {
-	out, err := osexec.CommandContext(ctx, "ip", "-4", "route", "show", "default").Output()
-	if err != nil {
-		return netip.Addr{}
-	}
-	fields := strings.Fields(string(out))
-	for i, f := range fields {
-		if f == "via" && i+1 < len(fields) {
-			if gw, err := netip.ParseAddr(fields[i+1]); err == nil && seg.Contains(gw) {
-				return gw
-			}
+	for _, gw := range routers(ctx, false) {
+		if seg.Contains(gw) {
+			return gw
 		}
 	}
 	return netip.Addr{}
+}
+
+// protected are the addresses the toolbox may not send from or claim: the
+// host's own, on every interface, and its routers'.
+func protected(ctx context.Context) []netip.Addr {
+	var out []netip.Addr
+	if ifaces, err := boundary.Host(nil); err == nil {
+		for _, i := range ifaces {
+			for _, a := range i.Addrs {
+				if !i.Loopback {
+					out = append(out, a.Addr())
+				}
+			}
+		}
+	}
+	return append(out, append(routers(ctx, false), routers(ctx, true)...)...)
+}
+
+// routers are the next hops of the host's default IPv4 or IPv6 routes.
+func routers(ctx context.Context, ipv6 bool) []netip.Addr {
+	cmd := osexec.CommandContext(ctx, "ip", "-4", "route", "show", "default")
+	if ipv6 {
+		cmd = osexec.CommandContext(ctx, "ip", "-6", "route", "show", "default")
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	return parseVia(string(out))
+}
+
+func parseVia(routes string) []netip.Addr {
+	var out []netip.Addr
+	fields := strings.Fields(routes)
+	for i, f := range fields {
+		if f == "via" && i+1 < len(fields) {
+			if a, err := netip.ParseAddr(fields[i+1]); err == nil {
+				out = append(out, a)
+			}
+		}
+	}
+	return out
 }
 
 func (p *plumber) startListeners(ctx context.Context, up func() listener.Upstream) {
