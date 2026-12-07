@@ -33,6 +33,9 @@ type fakeHKr struct {
 	srv     *httptest.Server
 	ready   chan *peer
 	clients identity.PublicKey
+	// endWith answers the handshake with a sealed `end` of this reason in
+	// place of `ready`.
+	endWith string
 }
 
 // peer is HKr's end of one connection, sealing and opening like HKr does.
@@ -80,6 +83,11 @@ func (f *fakeHKr) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.outbound, p.inbound = seal.NewStream(keys.ServerToClient), seal.NewStream(keys.ClientToServer)
+	if f.endWith != "" {
+		f.write(ctx, p, frame.Header{"t": "end", "reason": f.endWith}, nil)
+		c.Close(4003, f.endWith)
+		return
+	}
 	f.write(ctx, p, frame.Header{"t": "ready", "heartbeat_s": 15, "lan_exclusions": []any{"10.0.0.9/32"}}, nil)
 	f.ready <- p
 	<-r.Context().Done()
@@ -200,30 +208,56 @@ func TestRefusesAServerItDidNotPin(t *testing.T) {
 	_ = done
 }
 
-func TestRevokedExits(t *testing.T) {
-	c, f := client(t, "")
-	done := run(t, c)
-	ws := <-f.ready
-	ws.Close(4003, "revoked")
-
-	select {
-	case err := <-done:
-		if !errors.Is(err, ErrRevoked) {
-			t.Fatalf("want ErrRevoked, got %v", err)
+// HKr ends a connector with a sealed `end`, which only HKr can send.
+func TestASealedEndStopsTheConnector(t *testing.T) {
+	for reason, want := range map[string]error{"revoked": ErrRevoked, "superseded": ErrSuperseded} {
+		c, f := client(t, "")
+		done := run(t, c)
+		ws := <-f.ready
+		f.write(context.Background(), ws, frame.Header{"t": "end", "reason": reason}, nil)
+		ws.Close(4003, "revoked")
+		select {
+		case err := <-done:
+			if !errors.Is(err, want) {
+				t.Fatalf("%s: got %v", reason, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: did not stop", reason)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("did not exit on 4003")
 	}
 }
 
-func TestSupersededExits(t *testing.T) {
-	c, f := client(t, "")
-	done := run(t, c)
-	ws := <-f.ready
-	ws.Close(4009, "superseded")
+// A bare close code carries no seal: anyone between could send one. It is
+// an ordinary disconnect, and the connector reconnects.
+func TestABareCloseCodeIsOnlyADisconnect(t *testing.T) {
+	for _, code := range []websocket.StatusCode{4003, 4009} {
+		c, f := client(t, "")
+		done := run(t, c)
+		ws := <-f.ready
+		ws.Close(code, "forged")
+		select {
+		case err := <-done:
+			t.Fatalf("%d stopped the connector: %v", code, err)
+		case <-f.ready:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d: never reconnected", code)
+		}
+	}
+}
 
-	if err := <-done; !errors.Is(err, ErrSuperseded) {
-		t.Fatalf("want ErrSuperseded, got %v", err)
+// A connector HKr already revoked learns it after the handshake, from a
+// sealed `end` in place of `ready`.
+func TestAnEndInPlaceOfReadyStopsTheConnector(t *testing.T) {
+	c, f := client(t, "")
+	f.endWith = "revoked"
+	done := run(t, c)
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrRevoked) {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not stop")
 	}
 }
 
@@ -719,5 +753,68 @@ func TestAnInboxPastTheWindowIsRefused(t *testing.T) {
 	}
 	if _, err := in.Read(make([]byte, 8)); err == nil || errors.Is(err, io.EOF) {
 		t.Fatalf("read %v", err)
+	}
+}
+
+// A request cut off before HKr's last chunk ends in an error, so no
+// handler takes part of a file for the whole of it.
+func TestAnAbortedStreamIsNotAComplete(t *testing.T) {
+	s := newSession(nil, nil, nil)
+	r := newRequest(s, 1, frame.Header{"stream": true}, nil)
+	r.input.push([]byte("part"), false)
+	r.abort()
+	if _, err := io.ReadAll(r.Input); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("read the cut stream with %v", err)
+	}
+}
+
+// The toolbox's calls queue behind the connector's own frames, never with
+// them, or a busy toolbox would delay reports and damage control again.
+func TestTheToolboxsCallsGoOnTheOrdinaryQueue(t *testing.T) {
+	s := newSession(nil, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		if resp, err := s.HTTPStream(ctx, http.MethodPut, "/api/runs/r1/archive/a", http.Header{}, strings.NewReader("body")); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(s.normal) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(s.control) != 0 || len(s.normal) < 2 {
+		t.Fatalf("control queue %d, ordinary %d", len(s.control), len(s.normal))
+	}
+}
+
+// A call still waiting for window when the session ends is failed, so its
+// upload does not wait for good.
+func TestAWaitingUploadIsReleasedWhenTheSessionEnds(t *testing.T) {
+	s := newSession(nil, nil, nil)
+	id, call := s.newCall()
+	call.mu.Lock()
+	call.credit = 0
+	call.mu.Unlock()
+	took := make(chan bool, 1)
+	go func() {
+		_, ok := call.take(1)
+		took <- ok
+	}()
+	close(s.done)
+	resp, err := s.await(context.Background(), id, call, nil)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, errClosed) {
+		t.Fatalf("await %v", err)
+	}
+	select {
+	case ok := <-took:
+		if ok {
+			t.Fatal("got window from a closed session")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the upload is still waiting for window")
 	}
 }

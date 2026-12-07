@@ -244,3 +244,17 @@ func TestTheReleaseTrustsHKrProduction(t *testing.T) {
 	}
 	t.Fatal("HKr production's key is not built in")
 }
+
+// Whatever answered the enrollment, a proxy included, cannot drive root's
+// terminal with escape sequences or flood it.
+func TestAnEnrollRefusalIsPrintedSafely(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("\x1b]52;c;cm0gLXJmIH4=\x07blocked " + strings.Repeat("x", 4096)))
+	}))
+	defer srv.Close()
+	_, err := Enroll(t.Context(), request(srv, Trust{}), t.TempDir(), srv.Client())
+	if err == nil || strings.ContainsAny(err.Error(), "\x1b\x07") || len(err.Error()) > 600 || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("printed %q", err)
+	}
+}

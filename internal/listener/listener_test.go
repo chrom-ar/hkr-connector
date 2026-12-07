@@ -2,6 +2,7 @@ package listener
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -202,5 +204,29 @@ func TestAStalledBodyIsGivenUpOn(t *testing.T) {
 	reply, _ := io.ReadAll(conn)
 	if !strings.Contains(string(reply), "503") && !strings.Contains(string(reply), "400") {
 		t.Fatalf("a stalled body got %q", reply)
+	}
+}
+
+// cutUp answers with part of a body, then breaks.
+type cutUp struct{ fakeUp }
+
+func (cutUp) HTTP(context.Context, string, string, http.Header, []byte) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(io.MultiReader(
+		strings.NewReader("part of it"), iotest.ErrReader(errors.New("session closed"))))}, nil
+}
+
+// An answer cut off on the way from HKr reaches the toolbox broken, never
+// as a whole one.
+func TestACutAnswerReachesTheToolboxBroken(t *testing.T) {
+	srv := httptest.NewServer(HTTP(func() Upstream { return &cutUp{} }))
+	defer srv.Close()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/runs/r1/events", strings.NewReader("{}"))
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if _, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatal("a cut answer read as complete")
 	}
 }

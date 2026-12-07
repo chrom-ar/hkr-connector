@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 // The files Enroll writes in the state directory.
@@ -83,7 +84,7 @@ func Enroll(ctx context.Context, r Request, dir string, client *http.Client) (St
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusCreated {
-		return State{}, fmt.Errorf("enroll refused (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return State{}, fmt.Errorf("enroll refused (%d): %s", resp.StatusCode, printable(raw, 300))
 	}
 
 	var answer struct {
@@ -109,6 +110,25 @@ func Enroll(ctx context.Context, r Request, dir string, client *http.Client) (St
 		return State{}, err
 	}
 	return state, nil
+}
+
+// printable is what an unauthenticated answer may show on root's terminal:
+// no control characters, at most max bytes.
+func printable(raw []byte, max int) string {
+	s := strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r):
+			return ' '
+		case unicode.IsPrint(r):
+			return r
+		}
+		return -1
+	}, string(raw))
+	s = strings.TrimSpace(s)
+	if len(s) > max {
+		s = strings.ToValidUTF8(s[:max], "") + "…"
+	}
+	return s
 }
 
 // secure refuses plain HTTP, except to this machine (development).

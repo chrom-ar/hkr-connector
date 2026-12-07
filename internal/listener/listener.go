@@ -143,8 +143,12 @@ func relay(w http.ResponseWriter, resp *http.Response) {
 				flusher.Flush() // model answers stream as events
 			}
 		}
-		if err != nil {
+		if errors.Is(err, io.EOF) {
 			return
+		}
+		if err != nil {
+			// The toolbox must see a broken answer, not a short one.
+			panic(http.ErrAbortHandler)
 		}
 	}
 }

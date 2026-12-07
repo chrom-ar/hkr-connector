@@ -165,7 +165,7 @@ func (b *buffer) Close() error {
 // HKr's answer, its body streaming as it arrives.
 func (s *Session) HTTP(ctx context.Context, method, path string, header http.Header, body []byte) (*http.Response, error) {
 	id, call := s.newCall()
-	if err := s.Send(httpReq(id, method, path, header, false), body); err != nil {
+	if err := s.send(s.normal, httpReq(id, method, path, header, false), body); err != nil {
 		s.forgetCall(id)
 		return nil, err
 	}
@@ -177,7 +177,7 @@ func (s *Session) HTTP(ctx context.Context, method, path string, header http.Hea
 // or a body that cannot be read, cancels the upload.
 func (s *Session) HTTPStream(ctx context.Context, method, path string, header http.Header, body io.Reader) (*http.Response, error) {
 	id, call := s.newCall()
-	if err := s.Send(httpReq(id, method, path, header, true), nil); err != nil {
+	if err := s.send(s.normal, httpReq(id, method, path, header, true), nil); err != nil {
 		s.forgetCall(id)
 		return nil, err
 	}
@@ -198,7 +198,7 @@ func (s *Session) upload(id int64, call *httpCall, body io.Reader) error {
 			h["eof"] = true
 		}
 		seq++
-		return s.Send(h, data)
+		return s.send(s.normal, h, data)
 	}
 	for {
 		n, err := io.ReadFull(body, buf)
@@ -265,15 +265,16 @@ func (s *Session) forgetCall(id int64) {
 }
 
 func (s *Session) cancelCall(id int64) {
-	_ = s.Send(frame.Header{"t": "http_cancel", "id": id}, nil)
+	_ = s.send(s.normal, frame.Header{"t": "http_cancel", "id": id}, nil)
 }
 
 // await waits for HKr's answer. A streamed call whose upload failed before
 // any answer fails with the upload's error.
 func (s *Session) await(ctx context.Context, id int64, call *httpCall, uploaded chan error) (*http.Response, error) {
 	cleanup := func() { s.forgetCall(id) }
+	streamed := uploaded != nil
 	stop := context.AfterFunc(ctx, func() {
-		if uploaded != nil {
+		if streamed {
 			s.cancelCall(id)
 		}
 		call.fail(ctx.Err())
@@ -304,6 +305,7 @@ func (s *Session) await(ctx context.Context, id int64, call *httpCall, uploaded 
 			uploaded = nil
 		case <-s.done:
 			cleanup()
+			call.fail(errClosed)
 			return nil, errClosed
 		}
 	}

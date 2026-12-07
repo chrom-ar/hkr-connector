@@ -181,7 +181,12 @@ type runOptions struct {
 	diskLimit  int64 // bytes the toolbox may write
 }
 
-// httpClient honours HTTPS_PROXY, for corporate egress.
+// httpClient honours HTTPS_PROXY, for corporate egress, and follows no
+// redirect: nothing HKr serves the connector needs one.
 func httpClient() *http.Client {
-	return &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
+	return &http.Client{
+		Timeout:       60 * time.Second,
+		Transport:     &http.Transport{Proxy: http.ProxyFromEnvironment},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }

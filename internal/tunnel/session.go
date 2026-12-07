@@ -307,7 +307,7 @@ func (r *Request) abort() {
 	r.aborted = true
 	r.mu.Unlock()
 	r.cond.Broadcast()
-	r.input.push(nil, true)
+	r.input.cut()
 }
 
 // inlineBody is the most of an answer sent inside its res frame; anything
@@ -361,13 +361,13 @@ func (r *Request) finish() {
 // through is granted back as window. More than Window unread is HKr not
 // keeping to the window: the request fails and nothing is kept.
 type inbox struct {
-	mu       sync.Mutex
-	cond     *sync.Cond
-	chunks   [][]byte
-	queued   int
-	eof      bool
-	overflow bool
-	grant    func(int)
+	mu     sync.Mutex
+	cond   *sync.Cond
+	chunks [][]byte
+	queued int
+	eof    bool
+	err    error // the stream broke: over the window, or cut off
+	grant  func(int)
 }
 
 var errOverWindow = errors.New("tunnel: HKr sent past the window")
@@ -378,12 +378,22 @@ func newInbox(grant func(int)) *inbox {
 	return in
 }
 
+// cut breaks a stream that has not had its last chunk.
+func (in *inbox) cut() {
+	in.mu.Lock()
+	if !in.eof && in.err == nil {
+		in.err, in.chunks, in.queued = io.ErrUnexpectedEOF, nil, 0
+	}
+	in.mu.Unlock()
+	in.cond.Broadcast()
+}
+
 func (in *inbox) push(b []byte, eof bool) {
 	in.mu.Lock()
 	switch {
-	case in.overflow:
+	case in.err != nil:
 	case in.queued+len(b) > Window:
-		in.overflow, in.chunks, in.queued = true, nil, 0
+		in.err, in.chunks, in.queued = errOverWindow, nil, 0
 	case len(b) > 0:
 		in.chunks = append(in.chunks, b)
 		in.queued += len(b)
@@ -395,12 +405,12 @@ func (in *inbox) push(b []byte, eof bool) {
 
 func (in *inbox) Read(p []byte) (int, error) {
 	in.mu.Lock()
-	for len(in.chunks) == 0 && !in.eof && !in.overflow {
+	for len(in.chunks) == 0 && !in.eof && in.err == nil {
 		in.cond.Wait()
 	}
-	if in.overflow {
+	if in.err != nil {
 		in.mu.Unlock()
-		return 0, errOverWindow
+		return 0, in.err
 	}
 	if len(in.chunks) == 0 {
 		in.mu.Unlock()

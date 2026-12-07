@@ -473,5 +473,23 @@
     },
     "body_hex": "",
     "file": "res_disk_full.bin"
+  },
+  {
+    "name": "end_revoked",
+    "header": {
+      "t": "end",
+      "reason": "revoked"
+    },
+    "body_hex": "",
+    "file": "end_revoked.bin"
+  },
+  {
+    "name": "end_superseded",
+    "header": {
+      "t": "end",
+      "reason": "superseded"
+    },
+    "body_hex": "",
+    "file": "end_superseded.bin"
   }
 ]

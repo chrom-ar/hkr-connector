@@ -21,19 +21,19 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/seal"
 )
 
+// HKr ends a connector with a sealed `end` frame, never a bare close code:
+// a close code carries no seal, so anyone between could send one.
 var (
-	// ErrRevoked is HKr revoking this connector (close 4003): exit for good.
+	// ErrRevoked is HKr revoking this connector: exit for good.
 	ErrRevoked = errors.New("connector revoked in HKr")
-	// ErrSuperseded is a newer connector for the network taking over (4009).
+	// ErrSuperseded is a newer connector for the network taking over.
 	ErrSuperseded = errors.New("another connector took over this network")
 )
 
-// Close codes the connector sends or acts on.
+// Close codes the connector sends.
 const (
-	closeBadFrame   websocket.StatusCode = 4002
-	closeRevoked    websocket.StatusCode = 4003
-	closeSuperseded websocket.StatusCode = 4009
-	closeBadMAC     websocket.StatusCode = 4010
+	closeBadFrame websocket.StatusCode = 4002
+	closeBadMAC   websocket.StatusCode = 4010
 )
 
 // silence is how long a socket may stay quiet before it counts as dead;
@@ -122,12 +122,12 @@ func (c *Client) once(ctx context.Context) (up bool, err error) {
 
 	keys, err := c.handshake(ctx, ws)
 	if err != nil {
-		return false, closeError(err)
+		return false, err
 	}
 	inbound := seal.NewStream(keys.ServerToClient)
 	ready, err := expectReady(ctx, ws, inbound)
 	if err != nil {
-		return false, closeError(err)
+		return false, err
 	}
 	c.exclusions(ready)
 
@@ -170,11 +170,14 @@ func (c *Client) once(ctx context.Context) (up bool, err error) {
 				}
 			default:
 			}
-			return true, closeError(err)
+			return true, err
 		}
 		h, body, err := open(inbound, msg)
 		if err != nil {
 			return true, refuse(ws, err)
+		}
+		if frame.String(h, "t") == "end" {
+			return true, endError(h)
 		}
 		s.dispatch(sctx, h, body)
 	}
@@ -240,7 +243,11 @@ func expectReady(ctx context.Context, ws *websocket.Conn, inbound *seal.Stream) 
 	if err != nil {
 		return nil, refuse(ws, err)
 	}
-	if frame.String(h, "t") != "ready" {
+	switch frame.String(h, "t") {
+	case "ready":
+	case "end":
+		return nil, endError(h)
+	default:
 		return nil, fmt.Errorf("handshake: expected ready, got %q", frame.String(h, "t"))
 	}
 	return h, nil
@@ -295,12 +302,14 @@ func readPlain(ctx context.Context, ws *websocket.Conn) (frame.Header, error) {
 	return h, err
 }
 
-func closeError(err error) error {
-	switch websocket.CloseStatus(err) {
-	case closeRevoked:
+// endError is what a sealed `end` means; an unknown reason is a disconnect.
+func endError(h frame.Header) error {
+	switch reason := frame.String(h, "reason"); reason {
+	case "revoked":
 		return ErrRevoked
-	case closeSuperseded:
+	case "superseded":
 		return ErrSuperseded
+	default:
+		return fmt.Errorf("HKr ended the session: %q", reason)
 	}
-	return err
 }
