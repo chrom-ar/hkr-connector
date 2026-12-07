@@ -23,6 +23,10 @@ const (
 	MaxCalls = 64
 	// bodyIdle is how long a request body may stall.
 	bodyIdle = time.Minute
+	// outageHold is how long a call waits for HKr to be reachable again
+	// before it is told to retry: an agent ends its turn on a refused model
+	// call, so a short outage should not reach it.
+	outageHold = 5 * time.Minute
 )
 
 // Upstream is the live session to HKr; nil while disconnected.
@@ -43,7 +47,7 @@ var errTooLarge = errors.New("request body too large to forward")
 // HTTP forwards the run's routes; anything else is 404, and while HKr is
 // unreachable every call is 503 so the run's spool retries.
 func HTTP(up func() Upstream) http.Handler {
-	return handler{up: up, maxStream: MaxStreamBody, slots: make(chan struct{}, MaxCalls), bodyIdle: bodyIdle}
+	return handler{up: up, maxStream: MaxStreamBody, slots: make(chan struct{}, MaxCalls), bodyIdle: bodyIdle, hold: outageHold}
 }
 
 type handler struct {
@@ -51,6 +55,7 @@ type handler struct {
 	maxStream int64
 	slots     chan struct{}
 	bodyIdle  time.Duration
+	hold      time.Duration
 }
 
 func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -70,7 +75,7 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = &idleLimited{ReadCloser: r.Body, rc: http.NewResponseController(w), idle: h.bodyIdle}
-	u := h.up()
+	u := h.await(r.Context())
 	if u == nil {
 		unreachable(w)
 		return
@@ -149,6 +154,25 @@ func relay(w http.ResponseWriter, resp *http.Response) {
 		if err != nil {
 			// The toolbox must see a broken answer, not a short one.
 			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+// await is the live session, waiting up to the hold for one; nil if HKr
+// stayed unreachable or the caller left.
+func (h handler) await(ctx context.Context) Upstream {
+	deadline := time.Now().Add(h.hold)
+	for {
+		if u := h.up(); u != nil {
+			return u
+		}
+		if time.Now().After(deadline) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 }

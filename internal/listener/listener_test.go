@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -84,9 +85,11 @@ func TestRefusesOtherPaths(t *testing.T) {
 	}
 }
 
-func TestListenerReturns503WhileDown(t *testing.T) {
+func TestListenerReturns503WhileDownPastTheHold(t *testing.T) {
 	rec := httptest.NewRecorder()
-	HTTP(func() Upstream { return nil }).ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/events", nil))
+	h := HTTP(func() Upstream { return nil }).(handler)
+	h.hold = 100 * time.Millisecond
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/events", nil))
 	if rec.Code != 503 || rec.Header().Get("Retry-After") != "5" {
 		t.Fatalf("got %d %v", rec.Code, rec.Header())
 	}
@@ -228,5 +231,31 @@ func TestACutAnswerReachesTheToolboxBroken(t *testing.T) {
 	defer resp.Body.Close()
 	if _, err := io.ReadAll(resp.Body); err == nil {
 		t.Fatal("a cut answer read as complete")
+	}
+}
+
+// A call made while HKr is briefly unreachable waits for the session to
+// come back, rather than failing the agent's turn; past the hold it is
+// told to retry.
+func TestACallWaitsOutAShortOutage(t *testing.T) {
+	up := &fakeUp{}
+	var connected atomic.Bool
+	h := handler{up: func() Upstream {
+		if connected.Load() {
+			return up
+		}
+		return nil
+	}, maxStream: MaxStreamBody, slots: make(chan struct{}, 1), bodyIdle: time.Minute, hold: 2 * time.Second}
+	time.AfterFunc(300*time.Millisecond, func() { connected.Store(true) })
+	rec := serve(h, httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/model/v1/messages", strings.NewReader("{}")))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("a call during a short outage got %d", rec.Code)
+	}
+
+	connected.Store(false)
+	h.hold = 200 * time.Millisecond
+	rec = serve(h, httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/events", strings.NewReader("{}")))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("past the hold: %d", rec.Code)
 	}
 }
