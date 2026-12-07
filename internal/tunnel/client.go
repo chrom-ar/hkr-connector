@@ -132,6 +132,7 @@ func (c *Client) once(ctx context.Context) (up bool, err error) {
 
 	s := newSession(ws, c.Handler, seal.NewStream(keys.ClientToServer))
 	s.onExclusions = c.exclusions
+	go s.applyEdits()
 	c.mu.Lock()
 	c.session = s
 	c.mu.Unlock()
@@ -149,7 +150,12 @@ func (c *Client) once(ctx context.Context) (up bool, err error) {
 	sctx, stop := context.WithCancel(ctx)
 	defer stop()
 	writeErr := make(chan error, 1)
-	go func() { writeErr <- s.writer(sctx) }()
+	go func() {
+		err := s.write(sctx)
+		// Wake the reader too: the session is over.
+		_ = ws.CloseNow()
+		writeErr <- err
+	}()
 
 	for {
 		rctx, rcancel := context.WithTimeout(sctx, silence)

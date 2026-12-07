@@ -94,18 +94,33 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 			ex.ReportNow()
 		}
 	}
-	ex.unfenced = func(ctx context.Context) {
-		runID := a.RunID()
-		a.End(ctx)
+	out := &outbox{}
+	flush := func() {
 		if s := client.Session(); s != nil {
-			_ = s.Send(frame.Header{"t": "toolbox_stopped", "run_id": runID, "reason": "fence_update_failed"}, nil)
+			out.flush(func(h map[string]any) error { return s.Send(h, nil) })
 		}
 	}
+	stopToolbox := func(ctx context.Context, reason string) {
+		if runID := a.RunID(); runID != "" {
+			out.add(frame.Header{"t": "toolbox_stopped", "run_id": runID, "reason": reason})
+		}
+		a.End(ctx)
+		flush()
+	}
+	ex.unfenced = func(ctx context.Context) { stopToolbox(ctx, "fence_update_failed") }
+	go stopWhenOffline(ctx, offlineLimit, 30*time.Second,
+		func() bool { return client.Session() != nil },
+		func() bool { return a.RunID() != "" },
+		func(ctx context.Context) {
+			slog.Error("HKr has been unreachable too long; stopping the toolbox", "after", offlineLimit)
+			stopToolbox(ctx, "hkr_unreachable")
+		})
 	client.Handler = handler{agent: a, damage: dmg}
 	client.OnReady = func(s *tunnel.Session) {
 		ex.Report(s)
 		_ = s.Send(hostFrame(runtimeName), nil)
 		dmg.ReportAll()
+		flush()
 	}
 	client.OnExclusions = func(list []string) {
 		changed, tightened := sc.Set(list)
@@ -123,14 +138,19 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 	}
 	go reporter.flushLoop(ctx)
 	go ex.loop(ctx)
+	// A toolbox an earlier process left is unfenced from here on: nothing
+	// would apply new exclusions or damage control to it.
+	a.End(ctx)
 	err = client.Run(ctx)
-	if errors.Is(err, tunnel.ErrRevoked) {
-		ectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		a.End(ectx)
-	}
+	// Nothing supervises a toolbox once this process is gone.
+	ectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	a.End(ectx)
 	return err
 }
+
+// offlineLimit is how long a toolbox may run without HKr reachable.
+const offlineLimit = 15 * time.Minute
 
 // hostFrame is what HKr needs to know of this machine: the toolbox image's
 // platform, and where the toolbox runs.

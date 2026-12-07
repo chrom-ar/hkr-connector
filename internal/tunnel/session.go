@@ -24,15 +24,18 @@ const (
 var errClosed = errors.New("tunnel: session closed")
 
 // Session is one authenticated socket to HKr. Pings and pongs go out ahead
-// of everything else, so a long stream never starves the heartbeat. Frames
+// of everything else, so a long stream never starves the heartbeat; the
+// connector's own frames go next, ahead of the toolbox's traffic. Frames
 // are sealed by the writer, in wire order, because the sequence number in
 // each tag is implicit.
 type Session struct {
 	ws           *websocket.Conn
 	outbound     *seal.Stream
 	onExclusions func(frame.Header)
+	edits        latest
 	handler      Handler
 	prio         chan []byte
+	control      chan []byte
 	normal       chan []byte
 	done         chan struct{}
 	once         sync.Once
@@ -46,7 +49,8 @@ type Session struct {
 func newSession(ws *websocket.Conn, h Handler, outbound *seal.Stream) *Session {
 	return &Session{
 		ws: ws, handler: h, outbound: outbound,
-		prio: make(chan []byte, 16), normal: make(chan []byte, 64),
+		prio: make(chan []byte, 16), control: make(chan []byte, 64), normal: make(chan []byte, 64),
+		edits:    latest{ready: make(chan struct{}, 1)},
 		done:     make(chan struct{}),
 		requests: map[int64]*Request{}, https: map[int64]*httpCall{},
 	}
@@ -68,7 +72,7 @@ func (s *Session) close() {
 
 // Send queues a frame of the connector's own: violations, the boundary.
 func (s *Session) Send(h frame.Header, body []byte) error {
-	return s.send(s.normal, h, body)
+	return s.send(s.control, h, body)
 }
 
 func (s *Session) send(ch chan []byte, h frame.Header, body []byte) error {
@@ -84,24 +88,48 @@ func (s *Session) send(ch chan []byte, h frame.Header, body []byte) error {
 	}
 }
 
-func (s *Session) writer(ctx context.Context) error {
+// write sends what is queued, sealed, until the socket or ctx fails. Then
+// it closes the session, since nothing will drain the queues.
+func (s *Session) write(ctx context.Context) error {
+	defer s.close()
 	for {
-		var b []byte
-		select {
-		case b = <-s.prio:
-		default:
-			select {
-			case b = <-s.prio:
-			case b = <-s.normal:
-			case <-s.done:
-				return errClosed
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+		b, err := s.next(ctx)
+		if err != nil {
+			return err
 		}
 		if err := s.ws.Write(ctx, websocket.MessageBinary, s.outbound.Seal(b)); err != nil {
 			return err
 		}
+	}
+}
+
+// next is the frame to send next: a ping or pong first, then the
+// connector's own.
+func (s *Session) next(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case b := <-s.prio:
+		return b, nil
+	default:
+	}
+	select {
+	case b := <-s.control:
+		return b, nil
+	default:
+	}
+	select {
+	case b := <-s.prio:
+		return b, nil
+	case b := <-s.control:
+		return b, nil
+	case b := <-s.normal:
+		return b, nil
+	case <-s.done:
+		return nil, errClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -112,9 +140,7 @@ func (s *Session) dispatch(ctx context.Context, h frame.Header, body []byte) {
 		_ = s.send(s.prio, frame.Header{"t": "pong", "id": id}, nil)
 	case "pong":
 	case "exclusions":
-		if s.onExclusions != nil {
-			s.onExclusions(h)
-		}
+		s.edits.put(h)
 	case "req":
 		r := newRequest(s, id, h, body)
 		s.mu.Lock()
@@ -144,6 +170,46 @@ func (s *Session) dispatch(ctx context.Context, h frame.Header, body []byte) {
 			call.receive(h, body)
 		}
 	}
+}
+
+// applyEdits hands HKr's exclusion edits to onExclusions, off the reader
+// and in order; an edit overtaken by a newer one is skipped.
+func (s *Session) applyEdits() {
+	for {
+		select {
+		case <-s.edits.ready:
+			if h, ok := s.edits.take(); ok && s.onExclusions != nil {
+				s.onExclusions(h)
+			}
+		case <-s.done:
+			return
+		}
+	}
+}
+
+// latest holds the newest of a stream of values.
+type latest struct {
+	mu    sync.Mutex
+	v     frame.Header
+	ready chan struct{}
+}
+
+func (l *latest) put(v frame.Header) {
+	l.mu.Lock()
+	l.v = v
+	l.mu.Unlock()
+	select {
+	case l.ready <- struct{}{}:
+	default:
+	}
+}
+
+func (l *latest) take() (frame.Header, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	v := l.v
+	l.v = nil
+	return v, v != nil
 }
 
 func (s *Session) request(id int64) *Request {

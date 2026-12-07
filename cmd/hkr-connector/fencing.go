@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -35,4 +36,52 @@ func tryThrice(ctx context.Context, pause time.Duration, update func(context.Con
 		}
 	}
 	return err
+}
+
+// stopWhenOffline stops the toolbox once HKr has been unreachable for
+// limit: revocations and new exclusions arrive only from HKr, so a toolbox
+// cut off from it may not go on.
+func stopWhenOffline(ctx context.Context, limit, every time.Duration, connected, running func() bool, stop func(context.Context)) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	var down time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		switch {
+		case connected():
+			down = time.Time{}
+		case down.IsZero():
+			down = time.Now()
+		case running() && time.Since(down) >= limit:
+			stop(ctx)
+		}
+	}
+}
+
+// outbox keeps frames for HKr until a session takes them.
+type outbox struct {
+	mu      sync.Mutex
+	pending []map[string]any
+}
+
+func (o *outbox) add(h map[string]any) {
+	o.mu.Lock()
+	o.pending = append(o.pending, h)
+	o.mu.Unlock()
+}
+
+// flush sends what is pending, in order, and keeps what could not be sent.
+func (o *outbox) flush(send func(map[string]any) error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for len(o.pending) > 0 {
+		if send(o.pending[0]) != nil {
+			return
+		}
+		o.pending = o.pending[1:]
+	}
 }

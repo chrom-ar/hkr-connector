@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -50,3 +51,66 @@ func TestAFenceUpdateIsTriedThreeTimes(t *testing.T) {
 		t.Fatalf("err %v after %d calls", err, calls)
 	}
 }
+
+// Without HKr, revocations and new exclusions cannot arrive: after a while
+// offline the toolbox is stopped, once.
+func TestTheToolboxStopsAfterTooLongOffline(t *testing.T) {
+	var connected, running atomicBool
+	running.set(true)
+	stopped := make(chan struct{}, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stopWhenOffline(ctx, 60*time.Millisecond, 5*time.Millisecond, connected.get, running.get, func(context.Context) {
+		running.set(false)
+		stopped <- struct{}{}
+	})
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("the toolbox was never stopped")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("stopped twice")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestReconnectingInTimeKeepsTheToolbox(t *testing.T) {
+	var connected, running atomicBool
+	running.set(true)
+	stopped := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stopWhenOffline(ctx, 80*time.Millisecond, 5*time.Millisecond, connected.get, running.get, func(context.Context) { stopped <- struct{}{} })
+	for range 4 {
+		time.Sleep(50 * time.Millisecond)
+		connected.set(true)
+		time.Sleep(10 * time.Millisecond)
+		connected.set(false)
+	}
+	select {
+	case <-stopped:
+		t.Fatal("stopped although HKr came back each time")
+	default:
+	}
+}
+
+// A frame for HKr that finds it disconnected waits for the next session.
+func TestTheOutboxKeepsFramesUntilSent(t *testing.T) {
+	var o outbox
+	o.add(map[string]any{"t": "toolbox_stopped", "run_id": "r1"})
+	if o.flush(func(map[string]any) error { return errors.New("down") }); len(o.pending) != 1 {
+		t.Fatal("a frame that could not be sent was dropped")
+	}
+	var sent []string
+	o.flush(func(h map[string]any) error { sent = append(sent, h["run_id"].(string)); return nil })
+	if len(sent) != 1 || len(o.pending) != 0 {
+		t.Fatalf("sent %v, pending %v", sent, o.pending)
+	}
+}
+
+type atomicBool struct{ v atomic.Bool }
+
+func (b *atomicBool) get() bool  { return b.v.Load() }
+func (b *atomicBool) set(v bool) { b.v.Store(v) }

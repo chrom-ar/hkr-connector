@@ -118,7 +118,8 @@ Before you run it:
 With the packages, `sudo apt upgrade` or `sudo dnf upgrade`, then
 `sudo systemctl restart hkr-connector`. Otherwise, replace the binary with
 a newer checked release. HKr shows each connector's version, and the
-connector keeps its identity across upgrades.
+connector keeps its identity across upgrades. A restart removes a running
+toolbox, and HKr resumes its test in a new one.
 
 ## Use
 
@@ -150,7 +151,9 @@ connector keeps its identity across upgrades.
 | `hkr-connector version` | Prints its version |
 
 **Revoking** it in HKr stops it at once. It removes its toolbox and exits
-with status 3, and systemd leaves it stopped.
+with status 3, and systemd leaves it stopped. The connector removes its
+toolbox whenever it stops, and also when it has not reached HKr for
+15 minutes, since a revocation or a new exclusion could not reach it then.
 
 ## What it enforces
 

@@ -635,3 +635,75 @@ func TestAnUnreadableBodyCancelsTheCall(t *testing.T) {
 		t.Fatal("a call whose body failed answered without error")
 	}
 }
+
+// Handling an exclusions edit may wait on a full send queue; the socket's
+// reader must not wait with it, or pings and a revocation go unread.
+func TestASlowExclusionsEditDoesNotStopTheReader(t *testing.T) {
+	c, f := client(t, "")
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	edits := 0
+	c.OnExclusions = func([]string) {
+		edits++
+		if edits > 1 {
+			<-release
+		}
+	}
+	run(t, c)
+	ws := <-f.ready
+	in := frames(ws)
+	f.write(context.Background(), ws, frame.Header{"t": "exclusions", "lan_exclusions": []any{"10.0.5.0/24"}}, nil)
+	f.write(context.Background(), ws, frame.Header{"t": "ping", "id": 7}, nil)
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case fr := <-in:
+			if frame.String(fr.h, "t") == "pong" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("no pong while an exclusions edit was being handled")
+		}
+	}
+}
+
+// The connector's own frames (boundary, violations, damage control) go out
+// ahead of the toolbox's traffic, which they would otherwise queue behind.
+func TestTheConnectorsFramesPassTheToolboxsTraffic(t *testing.T) {
+	s := newSession(nil, nil, nil)
+	for range cap(s.normal) {
+		s.normal <- []byte("toolbox")
+	}
+	if err := s.Send(frame.Header{"t": "boundary"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.next(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, _, _ := frame.Decode(b); frame.String(h, "t") != "boundary" {
+		t.Fatalf("sent %q first", b)
+	}
+}
+
+// Once the writer stops, nothing drains the queues: every sender must be
+// released at once.
+func TestAStoppedWriterReleasesEverySender(t *testing.T) {
+	s := newSession(nil, nil, nil)
+	for range cap(s.normal) {
+		s.normal <- []byte("toolbox")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = s.write(ctx)
+	sent := make(chan error, 1)
+	go func() { sent <- s.send(s.normal, frame.Header{"t": "chunk"}, nil) }()
+	select {
+	case err := <-sent:
+		if !errors.Is(err, errClosed) {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("a sender is still waiting on a queue nothing drains")
+	}
+}

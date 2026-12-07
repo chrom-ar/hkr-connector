@@ -30,7 +30,8 @@ watched, so exclude anything that must not be disturbed.
 - Each side proves its identity with a key the other learned when you
   enrolled the connector, and every message is authenticated, so a proxy in
   between cannot alter or inject anything.
-- Revoking the connector in HKr stops it at once.
+- Revoking the connector in HKr stops it at once. If the connector cannot
+  reach HKr for 15 minutes, it stops the test on its own.
 
 ## What leaves your network
 
