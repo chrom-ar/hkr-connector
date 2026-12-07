@@ -1,12 +1,15 @@
 package bundled
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
@@ -34,7 +37,9 @@ var (
 		"/proc/timer_list", "/proc/timer_stats", "/proc/sched_debug", "/proc/scsi", "/sys/firmware",
 		"/sys/devices/virtual/powercap",
 	}
-	readonlyPaths = []string{"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"}
+	// /proc/dynamic_debug too: Docker leaves it to AppArmor, which the
+	// bundled runtime does not apply.
+	readonlyPaths = []string{"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger", "/proc/dynamic_debug"}
 )
 
 // Config is the OCI configuration of the toolbox id runs from img, with
@@ -77,7 +82,7 @@ func Config(img Image, s runtime.Spec, id string, paths BundlePaths, kernel stri
 		Linux: &specs.Linux{
 			Namespaces: []specs.LinuxNamespace{
 				{Type: specs.PIDNamespace}, {Type: specs.IPCNamespace}, {Type: specs.UTSNamespace},
-				{Type: specs.MountNamespace}, {Type: specs.NetworkNamespace},
+				{Type: specs.MountNamespace}, {Type: specs.NetworkNamespace}, {Type: specs.CgroupNamespace},
 			},
 			CgroupsPath:   "hkr-connector/" + id,
 			Seccomp:       seccomp,
@@ -225,6 +230,34 @@ func number(record []string, field int) (uint32, error) {
 	return uint32(n), err
 }
 
+// maxUserFile bounds the image's /etc/passwd and /etc/group, read as root.
+const maxUserFile = 1 << 20
+
+// readSmall reads a regular file of at most max bytes, without blocking
+// on a FIFO or following a link.
+func readSmall(path string, max int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > max {
+		return nil, fmt.Errorf("larger than %d bytes", max)
+	}
+	return raw, nil
+}
+
 // records are the lines of an /etc/passwd-style file of the image, split,
 // each with at least a name, a password and an id.
 func records(root, file string) ([][]string, error) {
@@ -232,9 +265,9 @@ func records(root, file string) ([][]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readSmall(path, maxUserFile)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("the image's %s: %w", file, err)
 	}
 	var out [][]string
 	for line := range strings.Lines(string(raw)) {

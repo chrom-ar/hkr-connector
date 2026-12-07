@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -282,5 +283,27 @@ func TestWriteFileMakesMissingDirectoriesInsideTheRoot(t *testing.T) {
 	_ = writeFile(root, "/hostlink/new/file", []byte("data"))
 	if _, err := os.Stat(filepath.Join(host, "new")); err == nil {
 		t.Fatal("made a directory on the host")
+	}
+}
+
+// The toolbox decides how many files it holds; copy_out lists them a batch
+// at a time and stops past a cap, so the root daemon's memory stays bounded.
+func TestCopyOutStopsPastItsEntryCap(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "many")
+	_ = os.MkdirAll(dir, 0o755)
+	for i := range 20 {
+		_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%02d", i)), nil, 0o644)
+	}
+	old := maxCopyOutEntries
+	maxCopyOutEntries = 10
+	t.Cleanup(func() { maxCopyOutEntries = old })
+	r, err := copyOut(root, "/many")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := io.Copy(io.Discard, r); err == nil {
+		t.Fatal("copied out past the entry cap")
 	}
 }

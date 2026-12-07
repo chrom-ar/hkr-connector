@@ -1,9 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/chrom-ar/hkr-connector/internal/tunnel"
 )
 
 // Nothing the connector asks of HKr is redirected: a redirect would send
@@ -22,5 +27,22 @@ func TestTheClientToHKrFollowsNoRedirect(t *testing.T) {
 	}
 	if followed {
 		t.Fatal("followed a redirect")
+	}
+}
+
+// A stop asked for (SIGTERM from systemd) is a clean exit; revocation and
+// takeover keep their codes, and a toolbox left behind is a failure.
+func TestExitCodes(t *testing.T) {
+	for err, want := range map[error]int{
+		nil:                    0,
+		context.Canceled:       0,
+		tunnel.ErrRevoked:      3,
+		tunnel.ErrSuperseded:   4,
+		errors.New("anything"): 1,
+		fmt.Errorf("%s; and a toolbox could not be removed: %w", tunnel.ErrRevoked.Error(), errors.New("busy")): 1,
+	} {
+		if got, _ := exitCode(err); got != want {
+			t.Errorf("%v exits %d, want %d", err, got, want)
+		}
 	}
 }

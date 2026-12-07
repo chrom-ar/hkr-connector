@@ -223,6 +223,10 @@ func settleFile(f *os.File, h *tar.Header, mode uint32) error {
 
 // copyOut is a tar of dir, its entries named under path.Base(dir), as
 // Docker's archive API names them.
+// maxCopyOutEntries caps the files and directories one copy_out walks:
+// the toolbox decides how many there are.
+var maxCopyOutEntries = 1_000_000
+
 func copyOut(root, dir string) (io.ReadCloser, error) {
 	rootfd, err := openRoot(root)
 	if err != nil {
@@ -240,7 +244,8 @@ func copyOut(root, dir string) (io.ReadCloser, error) {
 	pr, pw := io.Pipe()
 	go func() {
 		tw := tar.NewWriter(pw)
-		err := walk(tw, fd, path.Base(path.Clean("/"+dir)))
+		w := &walker{tw: tw, left: maxCopyOutEntries}
+		err := w.walk(fd, path.Base(path.Clean("/"+dir)))
 		if err == nil {
 			err = tw.Close()
 		}
@@ -268,7 +273,13 @@ func fileOrDir(fd int) error {
 }
 
 // walk writes the open file fd, named name, and all it holds; it closes fd.
-func walk(tw *tar.Writer, fd int, name string) error {
+// walker writes a tree as tar, counting down the entries it may visit.
+type walker struct {
+	tw   *tar.Writer
+	left int
+}
+
+func (w *walker) walk(fd int, name string) error {
 	f := os.NewFile(uintptr(fd), name)
 	defer func() { _ = f.Close() }()
 	var st unix.Stat_t
@@ -280,32 +291,43 @@ func walk(tw *tar.Writer, fd int, name string) error {
 	if isDir {
 		h.Name += "/"
 	}
-	if err := tw.WriteHeader(h); err != nil {
+	if w.left--; w.left < 0 {
+		return errors.New("copy out: too many files")
+	}
+	if err := w.tw.WriteHeader(h); err != nil {
 		return err
 	}
 	if !isDir {
-		_, err := io.Copy(tw, f)
+		_, err := io.Copy(w.tw, f)
 		return err
 	}
-	entries, err := f.ReadDir(-1)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if err := walkChild(tw, fd, e.Name(), name+"/"+e.Name()); err != nil {
+	// A batch at a time: the toolbox decides how large a directory is.
+	for {
+		entries, err := f.ReadDir(1024)
+		for _, e := range entries {
+			if err := w.walkChild(fd, e.Name(), name+"/"+e.Name()); err != nil {
+				return err
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 	}
-	return nil
 }
 
-func walkChild(tw *tar.Writer, dirfd int, child, name string) error {
+func (w *walker) walkChild(dirfd int, child, name string) error {
 	var st unix.Stat_t
 	if err := unix.Fstatat(dirfd, child, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFLNK:
+		if w.left--; w.left < 0 {
+			return errors.New("copy out: too many files")
+		}
 		buf := make([]byte, unix.PathMax)
 		n, err := unix.Readlinkat(dirfd, child, buf)
 		if err != nil {
@@ -313,7 +335,7 @@ func walkChild(tw *tar.Writer, dirfd int, child, name string) error {
 		}
 		h := header(name, &st)
 		h.Typeflag, h.Linkname = tar.TypeSymlink, string(buf[:n])
-		return tw.WriteHeader(h)
+		return w.tw.WriteHeader(h)
 	case unix.S_IFDIR, unix.S_IFREG:
 		fd, err := unix.Openat(dirfd, child, readFlags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
@@ -324,7 +346,7 @@ func walkChild(tw *tar.Writer, dirfd int, child, name string) error {
 			_ = unix.Close(fd)
 			return nil
 		}
-		return walk(tw, fd, name)
+		return w.walk(fd, name)
 	}
 	return nil
 }

@@ -30,7 +30,7 @@ import (
 const stateRoot = "/run/hkr-connector/crun"
 
 // stopGrace is how long Stop gives the toolbox after SIGTERM.
-const stopGrace = 10 * time.Second
+var stopGrace = 10 * time.Second
 
 // Runtime runs toolboxes with the embedded crun: one OCI bundle each,
 // under dir/containers, over an image unpacked under dir/images.
@@ -343,18 +343,62 @@ func (r *Runtime) state(ctx context.Context, id string) (crunState, error) {
 
 // State is "running", "stopped" or "gone".
 func (r *Runtime) State(ctx context.Context, id string) (string, error) {
+	if err := validID(id); err != nil {
+		return "", err
+	}
 	if _, err := os.Stat(r.bundle(id)); err != nil {
 		return "gone", nil
 	}
 	s, err := r.state(ctx, id)
-	if err == nil && s.Status == "running" {
+	switch {
+	case notExist(err):
+		return "stopped", nil
+	case err != nil:
+		// crun could not tell: the toolbox may well be running.
+		return "", fmt.Errorf("toolbox %s: %w", id, err)
+	case s.Status == "running":
 		return "running", nil
 	}
 	return "stopped", nil
 }
 
+// validID is an id containerID could have made: anything else, "" included,
+// could name some other path under the runtime's directory.
+func validID(id string) error {
+	run, ok := strings.CutPrefix(id, "hkr-")
+	if !ok || !runIDs.MatchString(run) {
+		return fmt.Errorf("%q is not a toolbox of the bundled runtime", id)
+	}
+	return nil
+}
+
+// isMountPoint is path being a mount point: on another device than its parent.
+func isMountPoint(path string) bool {
+	var st, parent unix.Stat_t
+	if unix.Lstat(path, &st) != nil || unix.Lstat(filepath.Dir(path), &parent) != nil {
+		return false
+	}
+	return st.Dev != parent.Dev
+}
+
+// notExist is crun saying it knows no such container.
+func notExist(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		text += string(exit.Stderr)
+	}
+	return strings.Contains(text, "No such file or directory") || strings.Contains(text, "does not exist")
+}
+
 // PID is the toolbox's init, whose network namespace netplumb fills.
 func (r *Runtime) PID(ctx context.Context, id string) (int, error) {
+	if err := validID(id); err != nil {
+		return 0, err
+	}
 	s, err := r.state(ctx, id)
 	if err != nil {
 		return 0, fmt.Errorf("toolbox %s: %w", id, err)
@@ -368,6 +412,9 @@ func (r *Runtime) PID(ctx context.Context, id string) (int, error) {
 // Exec runs a command in the toolbox as its own process runs, and waits.
 // On timeout the command is killed, answering 137 as Docker would.
 func (r *Runtime) Exec(ctx context.Context, id string, s runtime.ExecSpec) (runtime.ExecResult, error) {
+	if err := validID(id); err != nil {
+		return runtime.ExecResult{}, err
+	}
 	started := time.Now()
 	if _, err := r.PID(ctx, id); err != nil {
 		return runtime.ExecResult{}, err
@@ -414,7 +461,7 @@ func (r *Runtime) Exec(ctx context.Context, id string, s runtime.ExecSpec) (runt
 		}
 		code = cmd.ProcessState.ExitCode()
 	case <-ctx.Done():
-		killExec(pidFile)
+		killExec(pidFile, id)
 		_ = cmd.Process.Kill()
 		<-waited
 		code = 128 + int(syscall.SIGKILL)
@@ -446,17 +493,33 @@ func collect(ctx context.Context, output chan []byte, pipe *os.File) []byte {
 }
 
 // killExec kills the command crun exec started and the children still in
-// its process group; killing crun alone would leave them running.
-func killExec(pidFile string) {
+// its process group; killing crun alone would leave them running. By the
+// time it runs, the number may be another process's: it kills only one
+// still in the toolbox's cgroup, through a pidfd.
+func killExec(pidFile, id string) {
 	raw, err := os.ReadFile(pidFile)
 	if err != nil {
 		return
 	}
-	if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 1 {
-		if unix.Kill(-pid, unix.SIGKILL) != nil {
-			_ = unix.Kill(pid, unix.SIGKILL)
-		}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 1 {
+		return
 	}
+	pidfd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return
+	}
+	defer func() { _ = unix.Close(pidfd) }()
+	cgroup, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil || !strings.Contains(string(cgroup), "/hkr-connector/"+id+"\n") {
+		return
+	}
+	// The pidfd still holds that process, so its number is still its own.
+	if unix.PidfdSendSignal(pidfd, 0, nil, 0) != nil {
+		return
+	}
+	_ = unix.Kill(-pid, unix.SIGKILL)
+	_ = unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0)
 }
 
 // writeProcess is the exec's process: the toolbox's own user, capabilities
@@ -495,32 +558,46 @@ func capped(r io.Reader, max int) []byte {
 
 // WriteFile puts contents at file inside the toolbox.
 func (r *Runtime) WriteFile(_ context.Context, id, file string, contents []byte) error {
+	if err := validID(id); err != nil {
+		return err
+	}
 	return writeFile(r.rootfs(id), file, contents)
 }
 
 // CopyIn unpacks a tar stream into dir inside the toolbox.
 func (r *Runtime) CopyIn(_ context.Context, id, dir string, tarball io.Reader) error {
+	if err := validID(id); err != nil {
+		return err
+	}
 	return copyIn(r.rootfs(id), dir, tarball)
 }
 
 // CopyOut streams dir out of the toolbox as tar; the caller closes it.
 func (r *Runtime) CopyOut(_ context.Context, id, dir string) (io.ReadCloser, error) {
+	if err := validID(id); err != nil {
+		return nil, err
+	}
 	return copyOut(r.rootfs(id), dir)
 }
 
-// Stop sends the toolbox SIGTERM, and SIGKILL after stopGrace.
+// Stop sends the toolbox SIGTERM, and after stopGrace kills every process
+// in its cgroup: one tracing init could otherwise keep it up.
 func (r *Runtime) Stop(ctx context.Context, id string) error {
 	for _, step := range []struct {
-		signal string
-		wait   time.Duration
-	}{{"TERM", stopGrace}, {"KILL", 2 * time.Second}} {
-		if state, _ := r.State(ctx, id); state != "running" {
+		kill []string
+		wait time.Duration
+	}{{[]string{"kill", id, "TERM"}, stopGrace}, {[]string{"kill", "--all", id, "KILL"}, 2 * time.Second}} {
+		state, err := r.State(ctx, id)
+		if err != nil {
+			return err
+		}
+		if state != "running" {
 			return nil
 		}
-		_ = r.crunRun(ctx, "kill", id, step.signal)
+		_ = r.crunRun(ctx, step.kill...)
 		deadline := time.Now().Add(step.wait)
 		for time.Now().Before(deadline) {
-			if state, _ := r.State(ctx, id); state != "running" {
+			if state, err := r.State(ctx, id); err == nil && state != "running" {
 				return nil
 			}
 			time.Sleep(100 * time.Millisecond)
@@ -529,15 +606,20 @@ func (r *Runtime) Stop(ctx context.Context, id string) error {
 	return fmt.Errorf("toolbox %s did not stop", id)
 }
 
-// Remove deletes the toolbox, its root and its bundle.
+// Remove deletes the toolbox, its root and its bundle. crun deletes it
+// first, whatever the request's context: the bundle goes
+// only once crun has killed the toolbox or knows no such container.
 func (r *Runtime) Remove(ctx context.Context, id string) error {
-	if _, err := r.state(ctx, id); err == nil {
-		if err := r.crunRun(ctx, "delete", "--force", id); err != nil {
-			return err
-		}
+	if err := validID(id); err != nil {
+		return err
 	}
-	if err := unix.Unmount(r.rootfs(id), unix.MNT_DETACH); err != nil && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOENT) {
-		return fmt.Errorf("unmounting the toolbox's root: %w", err)
+	if err := r.crunRun(context.WithoutCancel(ctx), "delete", "--force", id); err != nil && !notExist(err) {
+		return err
+	}
+	if isMountPoint(r.rootfs(id)) {
+		if err := unix.Unmount(r.rootfs(id), unix.MNT_DETACH); err != nil && !errors.Is(err, unix.EINVAL) {
+			return fmt.Errorf("unmounting the toolbox's root: %w", err)
+		}
 	}
 	return os.RemoveAll(r.bundle(id))
 }
@@ -560,6 +642,9 @@ func (r *Runtime) List(ctx context.Context, label, value string) ([]runtime.Cont
 
 // Usage is the size of what the toolbox wrote: its overlay's upper layer.
 func (r *Runtime) Usage(_ context.Context, id string) (int64, error) {
+	if err := validID(id); err != nil {
+		return 0, err
+	}
 	return diskUsage(filepath.Join(r.bundle(id), "upper"))
 }
 

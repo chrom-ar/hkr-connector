@@ -6,7 +6,9 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
@@ -72,7 +74,7 @@ func TestConfigMatchesTheDockerPath(t *testing.T) {
 		}
 		ns = append(ns, n.Type)
 	}
-	if !reflect.DeepEqual(ns, []specs.LinuxNamespaceType{specs.PIDNamespace, specs.IPCNamespace, specs.UTSNamespace, specs.MountNamespace, specs.NetworkNamespace}) {
+	if !reflect.DeepEqual(ns, []specs.LinuxNamespaceType{specs.PIDNamespace, specs.IPCNamespace, specs.UTSNamespace, specs.MountNamespace, specs.NetworkNamespace, specs.CgroupNamespace}) {
 		t.Fatalf("namespaces %v", ns)
 	}
 	for dest, src := range map[string]string{"/.hkr/init": paths.Init, "/etc/hosts": paths.Hosts, "/etc/resolv.conf": paths.Resolv} {
@@ -170,5 +172,51 @@ func TestConfigLimitsTheToolbox(t *testing.T) {
 	r := s.Linux.Resources
 	if r.Memory == nil || *r.Memory.Limit != 6<<30 || *r.Memory.Swap != 6<<30 || r.Pids == nil || *r.Pids.Limit != 4096 {
 		t.Fatalf("resources %+v", r)
+	}
+}
+
+// The image's user files are read on the host as root: a huge one, or a
+// FIFO that would block for good, is refused.
+func TestAnUnreasonableUserFileIsRefused(t *testing.T) {
+	big := image(t, strings.Repeat("u:x:1:1::/:/bin/sh\n", 100000), "root:x:0:\n")
+	big.User = "u"
+	if _, err := Config(big, runtime.Spec{RunID: "r1"}, "hkr-r1", paths, "6.8.0"); err == nil {
+		t.Error("read a 2 MB /etc/passwd")
+	}
+	fifo := image(t, "", "root:x:0:\n")
+	fifo.User = "u"
+	passwd := filepath.Join(fifo.Rootfs, "etc/passwd")
+	_ = os.Remove(passwd)
+	if err := syscall.Mkfifo(passwd, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := Config(fifo, runtime.Spec{RunID: "r1"}, "hkr-r1", paths, "6.8.0")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("read a FIFO as /etc/passwd")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked on a FIFO")
+	}
+}
+
+// As under Docker on cgroup v2, the toolbox sees its own cgroup only, and
+// cannot write the kernel's dynamic debug control.
+func TestTheToolboxSeesOnlyItsOwnCgroup(t *testing.T) {
+	img := image(t, "root:x:0:0::/root:/bin/sh\n", "root:x:0:\n")
+	s, err := Config(img, runtime.Spec{RunID: "r1"}, "hkr-r1", paths, "6.8.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(s.Linux.Namespaces, func(n specs.LinuxNamespace) bool { return n.Type == specs.CgroupNamespace }) {
+		t.Error("no cgroup namespace")
+	}
+	if !slices.Contains(s.Linux.ReadonlyPaths, "/proc/dynamic_debug") {
+		t.Error("/proc/dynamic_debug is writable")
 	}
 }

@@ -49,17 +49,24 @@ func main() {
 	default:
 		usage()
 	}
-	switch {
-	case errors.Is(err, tunnel.ErrRevoked):
-		fmt.Fprintln(os.Stderr, "connector revoked in HKr; enroll again to use this machine")
-		os.Exit(3)
-	case errors.Is(err, tunnel.ErrSuperseded):
-		fmt.Fprintln(os.Stderr, "another connector took over this network")
-		os.Exit(4)
-	case err != nil:
-		fmt.Fprintln(os.Stderr, "hkr-connector:", err)
-		os.Exit(1)
+	if code, message := exitCode(err); code != 0 || message != "" {
+		fmt.Fprintln(os.Stderr, message)
+		os.Exit(code)
 	}
+}
+
+// exitCode is how the connector ends after err: 3 and 4 tell systemd not
+// to start it again; a stop it was asked for (SIGTERM) is a clean exit.
+func exitCode(err error) (int, string) {
+	switch {
+	case err == nil, errors.Is(err, context.Canceled):
+		return 0, ""
+	case errors.Is(err, tunnel.ErrRevoked):
+		return 3, "connector revoked in HKr; enroll again to use this machine"
+	case errors.Is(err, tunnel.ErrSuperseded):
+		return 4, "another connector took over this network"
+	}
+	return 1, "hkr-connector: " + err.Error()
 }
 
 func usage() {
