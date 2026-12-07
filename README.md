@@ -85,12 +85,20 @@ the Mac by Ethernet, for the same reason as above.
    limactl shell hkr
    ```
 
+   In the VM, start it as a service (`systemctl`), never in the
+   foreground: the service tests only the LAN, while `hkr-connector run`
+   alone would also take Lima's own network, which leads to your Mac.
+
 ### Any other Linux
 
 Download `hkr-connector_linux_amd64.tar.gz` (or `_arm64`) and
 `checksums.txt` from the [latest
 release](https://github.com/chrom-ar/hkr-connector/releases/latest), check
-them as below, and put `hkr-connector` in `/usr/local/bin`.
+them as below, and install it owned by root:
+
+```sh
+sudo install -o root -g root -m 0755 hkr-connector /usr/local/bin/
+```
 
 ### Check what you run
 

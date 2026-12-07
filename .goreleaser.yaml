@@ -32,15 +32,30 @@ archives:
     formats: [tar.gz]
     # Stable names, so releases/latest/download/<name> always works.
     name_template: "hkr-connector_{{ .Os }}_{{ .Arch }}"
+    # Owned by root, not the build account: extracted as root, the daemon's
+    # binary must not be writable by a local user with the builder's uid.
+    builds_info:
+      owner: root
+      group: root
+      mode: 0755
     files:
-      - README.md
-      - CHANGELOG.md
-      - LICENSE
-      - NOTICE
+      - src: README.md
+        info: &rootfile
+          owner: root
+          group: root
+          mode: 0644
+      - src: CHANGELOG.md
+        info: *rootfile
+      - src: LICENSE
+        info: *rootfile
+      - src: NOTICE
+        info: *rootfile
       - src: third_party/THIRD_PARTY_LICENSES
         dst: .
         strip_parent: true
-      - packaging/hkr-connector.service
+        info: *rootfile
+      - src: packaging/hkr-connector.service
+        info: *rootfile
 
 checksum:
   name_template: checksums.txt
@@ -67,6 +82,10 @@ nfpms:
         dst: /usr/share/doc/hkr-connector/NOTICE
       - src: third_party/THIRD_PARTY_LICENSES
         dst: /usr/share/doc/hkr-connector/THIRD_PARTY_LICENSES
+    scripts:
+      postinstall: packaging/postinstall.sh
+      preremove: packaging/preremove.sh
+      postremove: packaging/postremove.sh
     dependencies:
       - nftables
       - util-linux
