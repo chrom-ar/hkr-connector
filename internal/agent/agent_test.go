@@ -41,6 +41,7 @@ type fakeRuntime struct {
 	listed    []runtime.Container // what List gives; one toolbox by default
 	pids      []int               // what PID gives, in turn; 4242 by default
 	failRm    bool
+	listErr   error
 	timeouts  []time.Duration // of each Exec
 	mu        sync.Mutex
 	noImage   bool
@@ -122,6 +123,9 @@ func (f *fakeRuntime) Remove(_ context.Context, id string) error {
 	return nil
 }
 func (f *fakeRuntime) List(context.Context, string, string) ([]runtime.Container, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	if f.listed != nil {
 		return f.listed, nil
 	}
@@ -701,5 +705,30 @@ func TestAToolboxWhosePIDChangedIsRemoved(t *testing.T) {
 	}
 	if !removed(rt.calls) {
 		t.Fatalf("calls %v", rt.calls)
+	}
+}
+
+// A container this connector does not know, say one an earlier process
+// removed, is gone as far as HKr is concerned: it can resume at once.
+func TestAliveAnswersGoneForAnUnknownContainer(t *testing.T) {
+	a, _, _ := agent(t)
+	got, err := a.alive(context.Background(), "b707")
+	if err != nil || got["state"] != "gone" {
+		t.Fatalf("alive %v %v", got, err)
+	}
+	_ = a.Owned.Add("c0ffee")
+	if got, err := a.alive(context.Background(), "c0ffee"); err != nil || got["state"] != "running" {
+		t.Fatalf("its own: %v %v", got, err)
+	}
+}
+
+// A runtime that cannot list its containers says nothing about the
+// toolbox: alive fails rather than answer gone, or HKr would start a
+// second toolbox beside a live one.
+func TestAliveFailsWhenTheRuntimeCannotTell(t *testing.T) {
+	a, rt, _ := agent(t)
+	rt.listErr = errors.New("engine not answering")
+	if got, err := a.alive(context.Background(), "c0ffee"); err == nil {
+		t.Fatalf("answered %v", got)
 	}
 }

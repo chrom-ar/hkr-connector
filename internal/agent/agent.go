@@ -84,6 +84,15 @@ func (a *Agent) RunID() string {
 
 // Handle implements tunnel.Handler.
 func (a *Agent) Handle(ctx context.Context, r *tunnel.Request) {
+	if r.Op == "alive" {
+		result, err := a.alive(ctx, frame.String(r.Args, "container_id"))
+		if err != nil {
+			r.Fail(wireError(err).Error())
+			return
+		}
+		r.Respond(result, nil)
+		return
+	}
 	id, err := a.target(ctx, r.Op, frame.String(r.Args, "container_id"))
 	if err != nil {
 		r.Fail(err.Error())
@@ -113,11 +122,6 @@ func (a *Agent) Handle(ctx context.Context, r *tunnel.Request) {
 		err = a.Runtime.Stop(ctx, id)
 	case "cleanup":
 		err = a.cleanup(ctx, id)
-	case "alive":
-		var state string
-		if state, err = a.Runtime.State(ctx, id); err == nil {
-			result = map[string]any{"state": map[bool]string{true: "running", false: "gone"}[state == "running"]}
-		}
 	case "find_by_run":
 		result, err = a.find(ctx, frame.String(r.Args, "run_id"))
 	case "list":
@@ -169,6 +173,25 @@ func diskFull(err error) bool {
 	return errors.Is(err, syscall.ENOSPC) || err != nil && strings.Contains(err.Error(), syscall.ENOSPC.Error())
 }
 
+// alive tells HKr whether a toolbox still runs. One this connector does not
+// know, such as one an earlier process removed, is gone: HKr resumes the
+// run at once rather than waiting on it.
+func (a *Agent) alive(ctx context.Context, id string) (map[string]any, error) {
+	full, err := a.target(ctx, "alive", id)
+	switch {
+	case errors.Is(err, errNotOurs):
+		return map[string]any{"state": "gone"}, nil
+	case err != nil:
+		// The runtime could not say: the toolbox may well run.
+		return nil, err
+	}
+	state, err := a.Runtime.State(ctx, full)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"state": map[bool]string{true: "running", false: "gone"}[state == "running"]}, nil
+}
+
 // onContainer are the operations that act on a container HKr names.
 var onContainer = map[string]bool{
 	"exec": true, "exec_script": true, "write_file": true, "copy_in": true,
@@ -199,8 +222,10 @@ func (a *Agent) own(ctx context.Context, id string) (string, error) {
 			return c.ID, nil
 		}
 	}
-	return "", fmt.Errorf("container %q is not one this connector started", id)
+	return "", fmt.Errorf("container %q %w", id, errNotOurs)
 }
+
+var errNotOurs = errors.New("is not one this connector started")
 
 func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]any, error) {
 	image, err := a.loadedAs(frame.String(args, "image"))

@@ -375,7 +375,8 @@ func parseVia(routes string) []netip.Addr {
 func serveLink(ctx context.Context, l net.Listener, up func() listener.Upstream) {
 	srv := &http.Server{Handler: listener.HTTP(up), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
 	go func() { <-ctx.Done(); _ = srv.Close() }()
-	if err := srv.Serve(l); err != nil && ctx.Err() == nil {
+	// Closed on the way out, the listener ends quietly.
+	if err := srv.Serve(l); err != nil && ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
 		slog.Error("the toolbox's listener stopped", "error", err)
 	}
 }
