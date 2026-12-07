@@ -20,6 +20,11 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          # The tools module too: fetching it fresh each run failed on
+          # proxy hiccups.
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
       - run: make check
 
   # The boundary itself: namespaces, nftables and raw packet sockets, and
@@ -32,6 +37,11 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          # The tools module too: fetching it fresh each run failed on
+          # proxy hiccups.
+          cache-dependency-path: |
+            go.sum
+            tools/go.sum
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq iproute2 nftables util-linux iputils-ping
       - run: make crun
       - run: go test -c -tags netns -o netplumb.test ./internal/netplumb/
