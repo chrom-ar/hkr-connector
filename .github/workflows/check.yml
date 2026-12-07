@@ -45,4 +45,7 @@ jobs:
       - run: sudo ./engine.test -test.run '^TestARealEngine' -test.v
       - run: |
           sudo systemctl start podman.socket
+          # The first call starts the service behind the socket, which can
+          # take longer than the test's detection allows.
+          timeout 60 sh -c 'until sudo curl -sf --unix-socket /run/podman/podman.sock http://d/_ping; do sleep 1; done'
           sudo HKR_TEST_SOCKET=/run/podman/podman.sock ./engine.test -test.run '^TestARealEngine' -test.v
