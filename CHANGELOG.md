@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
 - First release. The connector lets HKr test a network from the inside over
   one outbound connection, inside a boundary it enforces and reports:
