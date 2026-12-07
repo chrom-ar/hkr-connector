@@ -358,14 +358,19 @@ func (r *Request) finish() {
 }
 
 // inbox is an io.Reader over chunks pushed as they arrive; every chunk read
-// through is granted back as window.
+// through is granted back as window. More than Window unread is HKr not
+// keeping to the window: the request fails and nothing is kept.
 type inbox struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	chunks [][]byte
-	eof    bool
-	grant  func(int)
+	mu       sync.Mutex
+	cond     *sync.Cond
+	chunks   [][]byte
+	queued   int
+	eof      bool
+	overflow bool
+	grant    func(int)
 }
+
+var errOverWindow = errors.New("tunnel: HKr sent past the window")
 
 func newInbox(grant func(int)) *inbox {
 	in := &inbox{grant: grant}
@@ -375,8 +380,13 @@ func newInbox(grant func(int)) *inbox {
 
 func (in *inbox) push(b []byte, eof bool) {
 	in.mu.Lock()
-	if len(b) > 0 {
+	switch {
+	case in.overflow:
+	case in.queued+len(b) > Window:
+		in.overflow, in.chunks, in.queued = true, nil, 0
+	case len(b) > 0:
 		in.chunks = append(in.chunks, b)
+		in.queued += len(b)
 	}
 	in.eof = in.eof || eof
 	in.mu.Unlock()
@@ -385,14 +395,19 @@ func (in *inbox) push(b []byte, eof bool) {
 
 func (in *inbox) Read(p []byte) (int, error) {
 	in.mu.Lock()
-	for len(in.chunks) == 0 && !in.eof {
+	for len(in.chunks) == 0 && !in.eof && !in.overflow {
 		in.cond.Wait()
+	}
+	if in.overflow {
+		in.mu.Unlock()
+		return 0, errOverWindow
 	}
 	if len(in.chunks) == 0 {
 		in.mu.Unlock()
 		return 0, io.EOF
 	}
 	n := copy(p, in.chunks[0])
+	in.queued -= n
 	whole := n == len(in.chunks[0])
 	if whole {
 		in.chunks = in.chunks[1:]

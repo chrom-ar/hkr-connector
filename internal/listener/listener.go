@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 const (
@@ -18,6 +19,10 @@ const (
 	InlineBody = 256 << 10
 	// MaxStreamBody is the most a streamed request may carry.
 	MaxStreamBody = 2 << 30
+	// MaxCalls is how many calls the toolbox may have open at once.
+	MaxCalls = 64
+	// bodyIdle is how long a request body may stall.
+	bodyIdle = time.Minute
 )
 
 // Upstream is the live session to HKr; nil while disconnected.
@@ -38,12 +43,14 @@ var errTooLarge = errors.New("request body too large to forward")
 // HTTP forwards the run's routes; anything else is 404, and while HKr is
 // unreachable every call is 503 so the run's spool retries.
 func HTTP(up func() Upstream) http.Handler {
-	return handler{up: up, maxStream: MaxStreamBody}
+	return handler{up: up, maxStream: MaxStreamBody, slots: make(chan struct{}, MaxCalls), bodyIdle: bodyIdle}
 }
 
 type handler struct {
 	up        func() Upstream
 	maxStream int64
+	slots     chan struct{}
+	bodyIdle  time.Duration
 }
 
 func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +62,14 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, errTooLarge.Error(), http.StatusRequestEntityTooLarge)
 		return
 	}
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	default:
+		retry(w, "too many calls at once; retry")
+		return
+	}
+	r.Body = &idleLimited{ReadCloser: r.Body, rc: http.NewResponseController(w), idle: h.bodyIdle}
 	u := h.up()
 	if u == nil {
 		unreachable(w)
@@ -134,7 +149,21 @@ func relay(w http.ResponseWriter, resp *http.Response) {
 	}
 }
 
-func unreachable(w http.ResponseWriter) {
+// idleLimited fails a body read that waits longer than idle for data.
+type idleLimited struct {
+	io.ReadCloser
+	rc   *http.ResponseController
+	idle time.Duration
+}
+
+func (b *idleLimited) Read(p []byte) (int, error) {
+	_ = b.rc.SetReadDeadline(time.Now().Add(b.idle))
+	return b.ReadCloser.Read(p)
+}
+
+func unreachable(w http.ResponseWriter) { retry(w, "HKr is unreachable; retry") }
+
+func retry(w http.ResponseWriter, why string) {
 	w.Header().Set("Retry-After", "5")
-	http.Error(w, "HKr is unreachable; retry", http.StatusServiceUnavailable)
+	http.Error(w, why, http.StatusServiceUnavailable)
 }

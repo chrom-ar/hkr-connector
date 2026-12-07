@@ -3,11 +3,13 @@ package listener
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeUp struct {
@@ -122,7 +124,7 @@ func TestABigOrChunkedBodyStreams(t *testing.T) {
 
 func TestABodyOverTheCapIs413(t *testing.T) {
 	const capBytes = 1 << 20
-	h := handler{up: func() Upstream { return &fakeUp{} }, maxStream: capBytes}
+	h := handler{up: func() Upstream { return &fakeUp{} }, maxStream: capBytes, slots: make(chan struct{}, 1), bodyIdle: time.Minute}
 	if rec := serve(h, put(strings.NewReader(""), capBytes+1)); rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("declared over the cap: %d", rec.Code)
 	}
@@ -135,5 +137,70 @@ func TestABodyOverTheCapIs413(t *testing.T) {
 func TestTheDefaultCapIsTwoGiB(t *testing.T) {
 	if MaxStreamBody != 2<<30 {
 		t.Fatalf("MaxStreamBody %d", MaxStreamBody)
+	}
+}
+
+// blockingUp holds every call until released.
+type blockingUp struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingUp) HTTP(ctx context.Context, _, _ string, _ http.Header, _ []byte) (*http.Response, error) {
+	b.entered <- struct{}{}
+	<-b.release
+	return accepted(), nil
+}
+
+func (b *blockingUp) HTTPStream(ctx context.Context, m, p string, h http.Header, body io.Reader) (*http.Response, error) {
+	if _, err := io.ReadAll(body); err != nil {
+		return nil, err
+	}
+	return b.HTTP(ctx, m, p, h, nil)
+}
+
+// The toolbox may hold only so many calls open at once: past that it is
+// told to retry, and the root daemon's memory stays bounded.
+func TestCallsPastTheLimitAreToldToRetry(t *testing.T) {
+	up := &blockingUp{entered: make(chan struct{}, MaxCalls), release: make(chan struct{})}
+	h := HTTP(func() Upstream { return up })
+	done := make(chan struct{}, MaxCalls)
+	for range MaxCalls {
+		go func() {
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/events", strings.NewReader("{}")))
+			done <- struct{}{}
+		}()
+	}
+	for range MaxCalls {
+		<-up.entered
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/events", strings.NewReader("{}")))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("call %d got %d", MaxCalls+1, rec.Code)
+	}
+	close(up.release)
+	for range MaxCalls {
+		<-done
+	}
+}
+
+// A body that stops arriving is given up on, so a stalled call does not
+// hold its buffers for good.
+func TestAStalledBodyIsGivenUpOn(t *testing.T) {
+	up := &fakeUp{}
+	h := handler{up: func() Upstream { return up }, maxStream: MaxStreamBody, slots: make(chan struct{}, 1), bodyIdle: 200 * time.Millisecond}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "POST /api/runs/r1/archive/a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel")
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	reply, _ := io.ReadAll(conn)
+	if !strings.Contains(string(reply), "503") && !strings.Contains(string(reply), "400") {
+		t.Fatalf("a stalled body got %q", reply)
 	}
 }

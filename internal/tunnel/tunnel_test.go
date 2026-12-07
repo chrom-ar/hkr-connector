@@ -707,3 +707,17 @@ func TestAStoppedWriterReleasesEverySender(t *testing.T) {
 		t.Fatal("a sender is still waiting on a queue nothing drains")
 	}
 }
+
+// HKr may run only Window ahead of what a request has read; anything past
+// that is a broken peer, and is not kept.
+func TestAnInboxPastTheWindowIsRefused(t *testing.T) {
+	in := newInbox(func(int) {})
+	in.push(make([]byte, Window), false)
+	in.push([]byte{1}, false)
+	if len(in.chunks) != 0 {
+		t.Fatalf("kept %d chunks past the window", len(in.chunks))
+	}
+	if _, err := in.Read(make([]byte, 8)); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("read %v", err)
+	}
+}

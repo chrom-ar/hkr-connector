@@ -40,6 +40,11 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 	if err := netplumb.Ready(); err != nil {
 		return err
 	}
+	link, err := listener.Listen(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = link.Close() }()
 	engine, runtimeName, err := chooseRuntime(runtime.DefaultSockets(), filepath.Join(opts.stateDir, "runtime"))
 	if err != nil {
 		return err
@@ -80,8 +85,8 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 	}
 	reporter := newReporter(client, reason, sc.Enforced)
 	a := &agent.Agent{Runtime: engine, Net: fence, Images: images, ConnectorID: state.ConnectorID}
+	go serveLink(ctx, link, up)
 	a.OnStarted = func(pid int, runID string) {
-		fence.startListeners(ctx, up)
 		reporter.watch(ctx, pid, runID)
 		ex.watch(ctx, pid)
 		dmg.start(ctx, pid, runID)
@@ -178,7 +183,6 @@ type plumber struct {
 	scope   *scope.Scope
 	ifaces  []string // as runOptions has them
 	dropped func() []net.HardwareAddr
-	once    sync.Once
 }
 
 // gateway is the router of the toolbox's segment; zero for none.
@@ -283,28 +287,12 @@ func parseVia(routes string) []netip.Addr {
 	return out
 }
 
-func (p *plumber) startListeners(ctx context.Context, up func() listener.Upstream) {
-	p.once.Do(func() {
-		go retryListen(ctx, "100.127.255.1:8787", func(l net.Listener) error {
-			return (&http.Server{Handler: listener.HTTP(up), ReadHeaderTimeout: 30 * time.Second}).Serve(l)
-		})
-	})
-}
-
-// The link address exists only while a toolbox is plumbed; listen when it does.
-func retryListen(ctx context.Context, addr string, serve func(net.Listener) error) {
-	var lc net.ListenConfig
-	for ctx.Err() == nil {
-		l, err := lc.Listen(ctx, "tcp", addr)
-		if err != nil {
-			time.Sleep(time.Second)
-			continue
-		}
-		go func() { <-ctx.Done(); _ = l.Close() }()
-		if err := serve(l); err != nil && ctx.Err() == nil {
-			slog.Warn("listener stopped", "addr", addr, "error", err)
-		}
-		_ = l.Close()
+// serveLink answers the toolbox on its link until ctx ends.
+func serveLink(ctx context.Context, l net.Listener, up func() listener.Upstream) {
+	srv := &http.Server{Handler: listener.HTTP(up), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+	go func() { <-ctx.Done(); _ = srv.Close() }()
+	if err := srv.Serve(l); err != nil && ctx.Err() == nil {
+		slog.Error("the toolbox's listener stopped", "error", err)
 	}
 }
 
