@@ -248,19 +248,56 @@ func hostResolv() ([]byte, error) {
 // start runs the toolbox detached. Its output goes to a log in the
 // bundle: crun hands the toolbox its own stdio, which a pipe would leave
 // open for as long as the toolbox runs.
+// start runs the toolbox with its output on a pipe the connector drains,
+// never on a host file, which root in the toolbox could reopen through
+// /proc/1/fd and make a setuid program. The last of it is kept for errors.
 func (r *Runtime) start(ctx context.Context, dir, id string) error {
-	log, err := os.Create(filepath.Join(dir, "toolbox.log"))
+	out, in, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	defer func() { _ = log.Close() }()
+	tail := &lastBytes{max: 2048}
+	drained := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(tail, out)
+		_ = out.Close()
+		close(drained)
+	}()
 	cmd := r.command(ctx, "run", "--detach", "--bundle", dir, id)
-	cmd.Stdout, cmd.Stderr = log, log
-	if err := cmd.Run(); err != nil {
-		tail, _ := os.ReadFile(log.Name())
-		return fmt.Errorf("crun run: %w: %s", err, strings.TrimSpace(string(tail[max(0, len(tail)-2048):])))
+	cmd.Stdout, cmd.Stderr = in, in
+	err = cmd.Run()
+	_ = in.Close() // the toolbox keeps its own end
+	if err != nil {
+		select {
+		case <-drained:
+		case <-time.After(2 * time.Second):
+		}
+		return fmt.Errorf("crun run: %w: %s", err, strings.TrimSpace(tail.String()))
 	}
 	return nil
+}
+
+// lastBytes keeps the last max bytes written to it.
+type lastBytes struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func (l *lastBytes) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.buf = append(l.buf, p...)
+	if extra := len(l.buf) - l.max; extra > 0 {
+		l.buf = append(l.buf[:0], l.buf[extra:]...)
+	}
+	return len(p), nil
+}
+
+func (l *lastBytes) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return string(l.buf)
 }
 
 // prune drops unpacked images no toolbox uses.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/chrom-ar/hkr-connector/internal/boundary"
 	"github.com/chrom-ar/hkr-connector/internal/neighbours"
+	"github.com/chrom-ar/hkr-connector/internal/nsnflog"
 )
 
 // toolboxMAC is the hardware address of the toolbox's dev.
@@ -347,5 +349,82 @@ func TestSmallIPv6ExclusionsAreProbed(t *testing.T) {
 	want := macOf(t, "exc", "exc0")
 	if len(found) != 1 || found[0].MAC.String() != want.String() {
 		t.Fatalf("found %v, want fd77::9 at %s", found, want)
+	}
+}
+
+// TestHelperForgeNFLOG sends every netfilter netlink socket in its
+// namespace a logged packet of its own making, prefixed "hkr-forged ".
+func TestHelperForgeNFLOG(t *testing.T) {
+	if os.Getenv("HKR_FORGE_NFLOG") == "" {
+		t.Skip("helper")
+	}
+	table, err := os.ReadFile("/proc/net/netlink")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := append([]byte("hkr-forged "), 0)
+	attrs := binary.NativeEndian.AppendUint16(nil, uint16(4+len(prefix)))
+	attrs = binary.NativeEndian.AppendUint16(attrs, 10)
+	attrs = append(attrs, prefix...)
+	for len(attrs)%4 != 0 {
+		attrs = append(attrs, 0)
+	}
+	body := append([]byte{unix.AF_INET, 0, 0, LogGroup}, attrs...)
+	msg := binary.NativeEndian.AppendUint32(nil, uint32(16+len(body)))
+	msg = binary.NativeEndian.AppendUint16(msg, 4<<8)
+	msg = append(append(msg, make([]byte, 10)...), body...)
+
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW, unix.NETLINK_NETFILTER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	for _, line := range strings.Split(string(table), "\n")[1:] {
+		f := strings.Fields(line)
+		if len(f) < 3 || f[1] != "12" || f[2] == "0" {
+			continue
+		}
+		pid, _ := strconv.ParseUint(f[2], 10, 32)
+		err := unix.Sendto(fd, msg, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Pid: uint32(pid)})
+		fmt.Printf("sent to %d: %v\n", pid, err)
+	}
+}
+
+// Only the kernel's logged packets are read: the toolbox cannot feed the
+// connector forged refusals, sightings of excluded hosts or handshake times.
+func TestTheToolboxCannotForgeLoggedPackets(t *testing.T) {
+	pid := lab(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	prefixes := make(chan string, 16)
+	go func() { _ = nsnflog.Listen(ctx, pid, LogGroup, func(p nsnflog.Packet) { prefixes <- p.Prefix }) }()
+	time.Sleep(300 * time.Millisecond)
+
+	self, _ := os.Executable()
+	cmd := toolbox(pid, self, "-test.run=^TestHelperForgeNFLOG$")
+	cmd.Env = append(os.Environ(), "HKR_FORGE_NFLOG=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("forge: %v %s", err, out)
+	}
+	// Without CAP_NET_ADMIN the kernel refuses to pass a netfilter message
+	// to any socket but its own.
+	if !strings.Contains(string(out), "sent to ") || strings.Contains(string(out), ": <nil>") {
+		t.Fatalf("the toolbox could address the connector's socket:\n%s", out)
+	}
+	_ = toolbox(pid, "ping", "-c1", "-W1", outside).Run()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case p := <-prefixes:
+			if p == "hkr-forged " {
+				t.Fatal("a packet the toolbox forged was read as logged")
+			}
+			if p == "hkr-drop " {
+				return
+			}
+		case <-deadline:
+			t.Fatal("the real refusal was never read; the test proves nothing")
+		}
 	}
 }

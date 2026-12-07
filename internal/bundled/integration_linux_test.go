@@ -418,3 +418,33 @@ func TestTheToolboxIsHeldToItsLimits(t *testing.T) {
 		t.Fatalf("usage %d then %d after writing 1 MiB", before, after)
 	}
 }
+
+// TestHelperInitOutput says what the toolbox's init writes to, and writes a
+// lot there.
+func TestHelperInitOutput(t *testing.T) {
+	if os.Getenv("HKR_IN_TOOLBOX") == "" {
+		t.Skip("helper")
+	}
+	for _, fd := range []string{"1", "2"} {
+		target, _ := os.Readlink("/proc/1/fd/" + fd)
+		os.Stdout.WriteString(fd + " " + strings.SplitN(target, ":", 2)[0] + "\n")
+	}
+	if f, err := os.OpenFile("/proc/1/fd/1", os.O_WRONLY, 0); err == nil {
+		_, _ = f.Write(bytes.Repeat([]byte("x"), 1<<20))
+		_ = f.Close()
+	}
+}
+
+// The toolbox's init writes to a pipe the connector drains, never to a file
+// on the host, which root in the toolbox could make a setuid program.
+func TestTheToolboxsOutputIsAPipe(t *testing.T) {
+	rt := newRuntime(t, runtimeDir(t))
+	id := provision(t, rt, "rout")
+	res, err := rt.Exec(context.Background(), id, runtime.ExecSpec{Cmd: []string{"/bin/helper", "-test.run=^TestHelperInitOutput$"}, Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(res.Output); !strings.Contains(got, "1 pipe\n2 pipe\n") {
+		t.Fatalf("init writes to (exit %d):\n%s", res.ExitCode, got)
+	}
+}
