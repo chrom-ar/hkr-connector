@@ -177,8 +177,12 @@ func (a *Agent) own(ctx context.Context, id string) error {
 }
 
 func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]any, error) {
+	image, err := a.loadedAs(frame.String(args, "image"))
+	if err != nil {
+		return nil, err
+	}
 	spec := runtime.Spec{
-		Image:       frame.String(args, "image"),
+		Image:       image,
 		Workdir:     frame.String(args, "workdir"),
 		RunID:       frame.String(args, "run_id"),
 		ConnectorID: a.ConnectorID,
@@ -220,6 +224,21 @@ func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]
 	// Unfenced: it never runs.
 	_ = a.Runtime.Remove(context.WithoutCancel(ctx), started.ID)
 	return nil, fmt.Errorf("could not fence the toolbox: %w", err)
+}
+
+// loadedAs is the ref the image HKr names, repository@digest, was loaded
+// under by image_load: the toolbox starts only from an image the connector
+// loaded and checked itself.
+func (a *Agent) loadedAs(image string) (string, error) {
+	repository, digest, ok := strings.Cut(image, "@")
+	if !ok || !strings.HasPrefix(digest, "sha256:") {
+		return "", errors.New("the image must be named by digest, as repository@sha256:…")
+	}
+	ref := a.Images.RefFor(repository, digest)
+	if ref == "" {
+		return "", runtime.ErrImageMissing
+	}
+	return ref, nil
 }
 
 func (a *Agent) exec(ctx context.Context, id string, args map[string]any) ([]byte, map[string]any, error) {

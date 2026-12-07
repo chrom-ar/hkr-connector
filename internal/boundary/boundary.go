@@ -127,15 +127,23 @@ func (b Boundary) Excludes(addr netip.Addr) bool {
 }
 
 // Report is the `boundary` frame HKr stores as the consent record: each
-// exclusion with the hosts resolved inside it.
+// exclusion with the hosts resolved inside it, one entry per address with
+// every MAC seen for it.
 func (b Boundary) Report(hosts []ExcludedHost) map[string]any {
 	excluded := make([]any, 0, len(b.Excluded))
 	for _, e := range b.Excluded {
 		inside := []any{}
 		for _, h := range hosts {
-			if e.Contains(h.IP) {
-				inside = append(inside, hostReport(h))
+			if !e.Contains(h.IP) {
+				continue
 			}
+			if last := len(inside) - 1; last >= 0 && inside[last].(map[string]any)["ip"] == h.IP.String() {
+				addMAC(inside[last].(map[string]any), h)
+				continue
+			}
+			entry := map[string]any{"ip": h.IP.String(), "macs": []string{}}
+			addMAC(entry, h)
+			inside = append(inside, entry)
 		}
 		excluded = append(excluded, map[string]any{"prefix": e.String(), "hosts": inside})
 	}
@@ -146,12 +154,13 @@ func (b Boundary) Report(hosts []ExcludedHost) map[string]any {
 	}
 }
 
-func hostReport(h ExcludedHost) map[string]any {
-	r := map[string]any{"ip": h.IP.String(), "mac": h.MAC.String()}
-	if h.Shared {
-		r["shared"] = true
+// addMAC adds h's MAC to its address's entry; one of them being the
+// gateway's means the host is refused by address only.
+func addMAC(entry map[string]any, h ExcludedHost) {
+	entry["macs"] = append(entry["macs"].([]string), h.MAC.String())
+	if h.Gateway {
+		entry["gateway"] = true
 	}
-	return r
 }
 
 func strings(ps []netip.Prefix) []string {

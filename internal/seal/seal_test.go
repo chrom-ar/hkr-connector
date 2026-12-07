@@ -32,7 +32,7 @@ type vectors struct {
 
 func load(t *testing.T) vectors {
 	t.Helper()
-	raw, err := os.ReadFile("../identity/testdata/handshake_v3.json")
+	raw, err := os.ReadFile("../identity/testdata/handshake_v4.json")
 	if err != nil {
 		t.Fatal(err)
 	}

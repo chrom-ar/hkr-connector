@@ -28,8 +28,9 @@ watched, so exclude anything that must not be disturbed.
 
 - One outbound HTTPS connection; no inbound port is opened.
 - Each side proves its identity with a key the other learned when you
-  enrolled the connector, and every message is authenticated, so a proxy in
-  between cannot alter or inject anything.
+  enrolled the connector, and every message is encrypted and
+  authenticated, so a proxy in between can neither read nor alter
+  anything.
 - Revoking the connector in HKr stops it at once. If the connector cannot
   reach HKr for 15 minutes, it stops the test on its own.
 

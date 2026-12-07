@@ -222,3 +222,16 @@ func TestArchiveWritesEveryLayerInOrder(t *testing.T) {
 		t.Fatalf("entries %v", names)
 	}
 }
+
+func TestRepositoryDropsTheTagOrDigest(t *testing.T) {
+	for ref, want := range map[string]string{
+		"hkr-runner:1":                     "hkr-runner",
+		"reg.example:5000/hkr-runner":      "reg.example:5000/hkr-runner",
+		"reg.example:5000/hkr-runner:2026": "reg.example:5000/hkr-runner",
+		"reg.example/hkr-runner@sha256:ab": "reg.example/hkr-runner",
+	} {
+		if got := Repository(ref); got != want {
+			t.Errorf("%s: %s", ref, got)
+		}
+	}
+}

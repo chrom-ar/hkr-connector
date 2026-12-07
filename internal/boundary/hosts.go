@@ -14,13 +14,13 @@ type Neighbour struct {
 }
 
 // ExcludedHost is a neighbour inside an exclusion. Its MAC is dropped at L2
-// unless Shared: it is the gateway's (proxy ARP, or the gateway excluded),
-// so dropping it would cut off what the customer did put in scope. A shared
+// unless it is the gateway's (proxy ARP, or the gateway excluded), so
+// dropping it would cut off what the customer did put in scope. A shared
 // host is still refused by address. No other MAC counts as shared, since one
 // forged ARP packet could tie it to an in-scope address.
 type ExcludedHost struct {
 	Neighbour
-	Shared bool
+	Gateway bool
 }
 
 // ExcludedHosts picks, from what the connector has seen, the hosts inside an
@@ -47,7 +47,7 @@ func (b Boundary) ExcludedHosts(seen []Neighbour, gatewayMAC net.HardwareAddr) [
 func DroppedMACs(hosts []ExcludedHost) []net.HardwareAddr {
 	var out []net.HardwareAddr
 	for _, h := range hosts {
-		if !h.Shared && !slices.ContainsFunc(out, func(m net.HardwareAddr) bool { return bytes.Equal(m, h.MAC) }) {
+		if !h.Gateway && !slices.ContainsFunc(out, func(m net.HardwareAddr) bool { return bytes.Equal(m, h.MAC) }) {
 			out = append(out, h.MAC)
 		}
 	}

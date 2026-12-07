@@ -106,10 +106,20 @@ func agent(t *testing.T) (*Agent, *fakeRuntime, *fakeNet) {
 	return &Agent{Runtime: rt, Net: nw, ConnectorID: "c1", Images: images}, rt, nw
 }
 
+// loadedImage relays and loads an image as r:1, and names it as HKr does.
+func loadedImage(t *testing.T, a *Agent) string {
+	t.Helper()
+	manifest, digest := relayed(t, a, []byte("config"), []byte("layer"))
+	if _, err := a.imageLoad(context.Background(), map[string]any{"ref": "r:1", "manifest": manifest, "digest": digest}); err != nil {
+		t.Fatal(err)
+	}
+	return "r@" + digest
+}
+
 func TestProvisionPlumbsBeforeAnswering(t *testing.T) {
 	a, rt, nw := agent(t)
 	res, err := a.provision(context.Background(), map[string]any{
-		"image": "r/i:t", "run_id": "run1", "workdir": "/w",
+		"image": loadedImage(t, a), "run_id": "run1", "workdir": "/w",
 		"env": []any{[]any{"A", "1"}},
 	})
 	if err != nil {
@@ -129,7 +139,7 @@ func TestProvisionPlumbsBeforeAnswering(t *testing.T) {
 func TestAContainerThatCannotBeFencedIsRemoved(t *testing.T) {
 	a, rt, nw := agent(t)
 	nw.fail = true
-	if _, err := a.provision(context.Background(), map[string]any{"image": "i", "run_id": "run1"}); err == nil {
+	if _, err := a.provision(context.Background(), map[string]any{"image": loadedImage(t, a), "run_id": "run1"}); err == nil {
 		t.Fatal("provisioned without a boundary")
 	}
 	if !contains(rt.calls, "remove") {
@@ -268,7 +278,7 @@ func TestImageLoadLoadsAndProvisionReportsTheDigest(t *testing.T) {
 		t.Fatalf("res %v calls %v", res, rt.calls)
 	}
 
-	got, err := a.provision(context.Background(), map[string]any{"image": "hkr-runner:1", "run_id": "run1"})
+	got, err := a.provision(context.Background(), map[string]any{"image": "hkr-runner@" + digest, "run_id": "run1"})
 	if err != nil || got["digest"] != digest {
 		t.Fatalf("provision %v %v", got, err)
 	}
@@ -285,8 +295,9 @@ func TestImageLoadRefusesAManifestThatIsNotTheDigest(t *testing.T) {
 
 func TestProvisionAnswersImageMissingExactly(t *testing.T) {
 	a, rt, _ := agent(t)
+	image := loadedImage(t, a)
 	rt.noImage = true
-	_, err := a.provision(context.Background(), map[string]any{"image": "hkr-runner:latest", "run_id": "run1"})
+	_, err := a.provision(context.Background(), map[string]any{"image": image, "run_id": "run1"})
 	if err == nil || err.Error() != "image_missing" {
 		t.Fatalf("got %v, want exactly image_missing", err)
 	}
@@ -300,7 +311,7 @@ func TestProvisionGivesUpTheCachedImageForDiskSpace(t *testing.T) {
 	}
 	rt.fullFor = 1
 
-	res, err := a.provision(context.Background(), map[string]any{"image": "r:1", "run_id": "run1"})
+	res, err := a.provision(context.Background(), map[string]any{"image": "r@" + digest, "run_id": "run1"})
 	if err != nil || res["digest"] != digest {
 		t.Fatalf("provision %v %v", res, err)
 	}
@@ -311,8 +322,9 @@ func TestProvisionGivesUpTheCachedImageForDiskSpace(t *testing.T) {
 
 func TestAFullDiskAnswersDiskFullExactly(t *testing.T) {
 	a, rt, _ := agent(t)
+	image := loadedImage(t, a)
 	rt.fullFor = 2
-	_, err := a.provision(context.Background(), map[string]any{"image": "r:1", "run_id": "run1"})
+	_, err := a.provision(context.Background(), map[string]any{"image": image, "run_id": "run1"})
 	for _, full := range []error{err, &os.PathError{Op: "write", Path: "/x", Err: syscall.ENOSPC}} {
 		if got := wireError(full).Error(); got != "disk_full" {
 			t.Errorf("%v answers %q", full, got)
@@ -328,5 +340,34 @@ func TestEndRemovesTheToolboxesAnEarlierProcessLeft(t *testing.T) {
 	a.End(context.Background())
 	if !reflect.DeepEqual(rt.calls, []string{"remove"}) || !reflect.DeepEqual(nw.calls, []string{"unplumb"}) {
 		t.Fatalf("runtime %v, network %v", rt.calls, nw.calls)
+	}
+}
+
+// HKr names the image by the digest image_load carried; the toolbox starts
+// from the image the connector loaded and checked for it.
+func TestProvisionStartsTheImageLoadedForTheDigest(t *testing.T) {
+	a, rt, _ := agent(t)
+	manifest, digest := relayed(t, a, []byte("config"), []byte("layer"))
+	if _, err := a.imageLoad(context.Background(), map[string]any{"ref": "reg.example/hkr-runner:latest", "manifest": manifest, "digest": digest}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.provision(context.Background(), map[string]any{"image": "reg.example/hkr-runner@" + digest, "run_id": "run1"})
+	if err != nil || got["digest"] != digest || rt.spec.Image != "reg.example/hkr-runner:latest" {
+		t.Fatalf("provision %v %v, started %q", got, err, rt.spec.Image)
+	}
+	for _, image := range []string{"reg.example/hkr-runner@" + sha([]byte("other")), "reg.example/other@" + digest} {
+		if _, err := a.provision(context.Background(), map[string]any{"image": image, "run_id": "run1"}); err == nil || err.Error() != "image_missing" {
+			t.Errorf("%s: got %v, want image_missing", image, err)
+		}
+	}
+}
+
+func TestProvisionRefusesAnImageNotNamedByDigest(t *testing.T) {
+	a, rt, _ := agent(t)
+	if _, err := a.provision(context.Background(), map[string]any{"image": "reg.example/hkr-runner:latest", "run_id": "run1"}); err == nil {
+		t.Fatal("started an image named by tag")
+	}
+	if contains(rt.calls, "provision") {
+		t.Fatal("the runtime was asked to start it")
 	}
 }

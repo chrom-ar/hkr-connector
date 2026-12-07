@@ -1,9 +1,12 @@
 package boundary
 
 import (
+	"encoding/json"
 	"net"
 	"net/netip"
+	"os"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -72,18 +75,58 @@ func TestLinkNetIsNeverInTheBoundary(t *testing.T) {
 	}
 }
 
-func TestReportIsWhatHKrStores(t *testing.T) {
-	b := Discover(ifaces(), []netip.Prefix{p("10.0.0.9/32")})
-	r := b.Report([]ExcludedHost{{Neighbour: Neighbour{netip.MustParseAddr("10.0.0.9"), mac("aa:bb:cc:dd:ee:09")}}})
-
-	wantExcluded := []any{map[string]any{"prefix": "10.0.0.9/32", "hosts": []any{
-		map[string]any{"ip": "10.0.0.9", "mac": "aa:bb:cc:dd:ee:09"},
-	}}}
-	if !reflect.DeepEqual(r["segments"], []string{"10.0.0.0/24", "192.168.7.0/24", "fd12:3456::/64"}) ||
-		!reflect.DeepEqual(r["excluded"], wantExcluded) ||
-		!reflect.DeepEqual(r["interfaces"], []string{"eth0", "eth1"}) {
-		t.Fatalf("report %v", r)
+// The report is the shared vector HKr reads, byte for byte once encoded:
+// one entry per host, with every MAC seen for it.
+func TestReportIsTheSharedVector(t *testing.T) {
+	b := Boundary{
+		Segments:   []netip.Prefix{p("10.77.0.0/24"), p("fd12::/64")},
+		Excluded:   []netip.Prefix{p("10.77.0.8/29"), p("10.77.0.100/32")},
+		Interfaces: []string{"eth0"},
 	}
+	r := b.Report([]ExcludedHost{
+		{Neighbour: n("10.77.0.9", "aa:bb:cc:dd:ee:09")},
+		{Neighbour: n("10.77.0.9", "aa:bb:cc:dd:ee:0a")},
+		{Neighbour: n("10.77.0.10", "aa:bb:cc:dd:ee:01"), Gateway: true},
+	})
+	r["t"] = "boundary"
+	r["requested"] = []string{"10.77.0.8/29", "10.77.0.100/32", "10.99.0.0/16"}
+
+	raw, err := os.ReadFile("../frame/testdata/frames.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors []struct {
+		Name   string         `json:"name"`
+		Header map[string]any `json:"header"`
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(vectors, func(v struct {
+		Name   string         `json:"name"`
+		Header map[string]any `json:"header"`
+	}) bool {
+		return v.Name == "boundary_v4"
+	})
+	if i < 0 {
+		t.Fatal("no boundary_v4 vector")
+	}
+	if got, want := asJSON(t, r), asJSON(t, vectors[i].Header); got != want {
+		t.Fatalf("report\n%s\nvector\n%s", got, want)
+	}
+}
+
+// asJSON is v as canonical JSON: keys sorted, as frame.Encode writes them.
+func asJSON(t *testing.T, v any) string {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var generic any
+	_ = json.Unmarshal(raw, &generic)
+	out, _ := json.Marshal(generic)
+	return string(out)
 }
 
 func mac(s string) net.HardwareAddr {
@@ -132,7 +175,7 @@ func TestOnlyTheGatewaysMACIsShared(t *testing.T) {
 	hosts := b.ExcludedHosts(seen, mac("aa:00:00:00:00:01"))
 	shared := map[string]bool{}
 	for _, h := range hosts {
-		shared[h.IP.String()] = h.Shared
+		shared[h.IP.String()] = h.Gateway
 	}
 	if !reflect.DeepEqual(shared, map[string]bool{"10.0.0.9": true, "10.0.0.10": false, "10.0.0.11": false}) {
 		t.Fatalf("shared %v", shared)

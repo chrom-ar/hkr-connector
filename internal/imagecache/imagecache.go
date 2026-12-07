@@ -14,6 +14,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -300,6 +301,28 @@ func (c *Cache) Digest(ref string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.readRefs()[ref].Digest
+}
+
+// RefFor is the ref loaded from digest into repository; "" for none.
+func (c *Cache) RefFor(repository, digest string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	refs := c.readRefs()
+	for _, ref := range slices.Sorted(maps.Keys(refs)) {
+		if refs[ref].Digest == digest && Repository(ref) == repository {
+			return ref
+		}
+	}
+	return ""
+}
+
+// Repository is ref without its tag or digest.
+func Repository(ref string) string {
+	ref, _, _ = strings.Cut(ref, "@")
+	if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
+		return ref[:i]
+	}
+	return ref
 }
 
 // BlobsOf is the blobs ref was loaded from.

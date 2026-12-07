@@ -16,9 +16,9 @@ import (
 
 // Protocol is the handshake's version, and with it its one set of
 // algorithms: both sides sign it, so there is nothing to downgrade.
-const Protocol = 3
+const Protocol = 4
 
-const domain = "hkr-connector/v3"
+const domain = "hkr-connector/v4"
 
 // Nonce is 32 random bytes in lowercase hex.
 func Nonce() string {

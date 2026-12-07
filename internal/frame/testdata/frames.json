@@ -47,7 +47,7 @@
     "file": "hello.bin"
   },
   {
-    "name": "boundary_v2",
+    "name": "boundary_v4",
     "header": {
       "t": "boundary",
       "segments": [
@@ -63,12 +63,17 @@
           "hosts": [
             {
               "ip": "10.77.0.9",
-              "mac": "aa:bb:cc:dd:ee:09"
+              "macs": [
+                "aa:bb:cc:dd:ee:09",
+                "aa:bb:cc:dd:ee:0a"
+              ]
             },
             {
               "ip": "10.77.0.10",
-              "mac": "aa:bb:cc:dd:ee:01",
-              "shared": true
+              "macs": [
+                "aa:bb:cc:dd:ee:01"
+              ],
+              "gateway": true
             }
           ]
         },
@@ -84,7 +89,17 @@
       ]
     },
     "body_hex": "",
-    "file": "boundary_v2.bin"
+    "file": "boundary_v4.bin"
+  },
+  {
+    "name": "toolbox_stopped",
+    "header": {
+      "t": "toolbox_stopped",
+      "run_id": "r1",
+      "reason": "hkr_unreachable"
+    },
+    "body_hex": "",
+    "file": "toolbox_stopped.bin"
   },
   {
     "name": "l2_activity",
@@ -417,13 +432,13 @@
     "file": "res_missing_blob.bin"
   },
   {
-    "name": "req_provision_v2",
+    "name": "req_provision_v4",
     "header": {
       "t": "req",
       "id": 23,
       "op": "provision",
       "args": {
-        "image": "hkr-runner:2026.12.02",
+        "image": "539247475729.dkr.ecr.sa-east-1.amazonaws.com/hkr-runner@sha256:7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
         "env": [
           [
             "HKR_RUN_ID",
@@ -435,7 +450,7 @@
       }
     },
     "body_hex": "",
-    "file": "req_provision_v2.bin"
+    "file": "req_provision_v4.bin"
   },
   {
     "name": "res_image_missing",

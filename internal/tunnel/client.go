@@ -1,6 +1,7 @@
 // Package tunnel is the connector's one connection to HKr: a WebSocket on
-// 443 that it dials out and keeps, authenticated by the Ed25519 handshake in
-// package identity and a MAC on every frame after it (package seal), carrying HKr's requests in and the run's traffic out.
+// 443 that it dials out and keeps, authenticated by the handshake in
+// package identity and sealed frame by frame after it (package seal),
+// carrying HKr's requests in and the run's traffic out.
 package tunnel
 
 import (
