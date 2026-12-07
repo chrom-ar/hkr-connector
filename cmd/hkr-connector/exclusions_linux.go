@@ -84,7 +84,7 @@ func (e *exclusions) Dropped() []net.HardwareAddr {
 }
 
 func (e *exclusions) fence(ctx context.Context) netplumb.Fence {
-	return netplumb.Fence{Boundary: e.scope.Enforced(), Protected: protected(ctx), Dropped: e.Dropped()}
+	return hostFence(ctx, e.scope.Enforced(), e.Dropped())
 }
 
 // Reason is why the fence refused a packet, as HKr shows it.

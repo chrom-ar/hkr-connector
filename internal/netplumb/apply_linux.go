@@ -69,6 +69,12 @@ func Apply(ctx context.Context, p Plan) error {
 	steps = [][]string{
 		// The link is IPv4 only: nothing to discover there, nothing to report.
 		ns("sysctl", "-qw", "net.ipv6.conf.eth1.disable_ipv6=1"),
+		// The toolbox routes nothing between its two links.
+		ns("sysctl", "-qw", "net.ipv4.ip_forward=0"),
+		ns("sysctl", "-qw", "net.ipv6.conf.all.forwarding=0"),
+		// Each packet passes the fence alone: offload batches would let a
+		// paced host get many for one.
+		ns("ip", "link", "set", "eth0", "gso_max_segs", "1"),
 		ns("ip", "link", "set", "lo", "up"),
 		ns("ip", "addr", "add", p.Address.String(), "dev", "eth0"),
 		ns("ip", "addr", "add", linkGuest, "dev", "eth1"),
@@ -143,6 +149,9 @@ func SegmentMAC(ctx context.Context, pid int) (net.HardwareAddr, error) {
 // with the namespace.
 func Teardown(ctx context.Context) error {
 	_ = run(ctx, nil, "nft", "delete", "table", "inet", "hkr_host")
+	// What an Apply cut short may have left on the host.
+	_ = run(ctx, nil, "ip", "link", "del", macvlan)
+	_ = run(ctx, nil, "ip", "link", "del", peerLink)
 	return run(ctx, nil, "ip", "link", "del", hostLink)
 }
 

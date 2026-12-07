@@ -234,8 +234,10 @@ func (p *plumber) Plumb(ctx context.Context, pid int) (netip.Prefix, error) {
 		return netip.Prefix{}, err
 	}
 	gw := defaultGateway(ctx, seg)
-	fence := netplumb.Fence{Boundary: p.scope.BeginRun(), Protected: protected(ctx), Dropped: p.dropped()}
-	usable := func(a netip.Addr) bool { return fence.Boundary.Allows(a) && !slices.Contains(fence.Protected, a) }
+	fence := hostFence(ctx, p.scope.BeginRun(), p.dropped())
+	usable := func(a netip.Addr) bool {
+		return fence.Boundary.Allows(a) && !slices.Contains(fence.Host, a) && !slices.Contains(fence.Routers, a)
+	}
 	addr, err := netplumb.PickAddress(ctx, seg, usable, netplumb.ARP{Iface: parent})
 	if err != nil {
 		p.scope.EndRun()
@@ -279,20 +281,31 @@ func defaultGateway(ctx context.Context, seg netip.Prefix) netip.Addr {
 	return netip.Addr{}
 }
 
-// protected are the addresses the toolbox may not send from or claim: the
-// host's own, on every interface, and its routers'.
-func protected(ctx context.Context) []netip.Addr {
-	var out []netip.Addr
-	if ifaces, err := boundary.Host(nil); err == nil {
-		for _, i := range ifaces {
-			for _, a := range i.Addrs {
-				if !i.Loopback {
-					out = append(out, a.Addr())
+// hostFence is the fence for b: with this host's own addresses and
+// hardware addresses, on every interface, and its routers'.
+func hostFence(ctx context.Context, b boundary.Boundary, dropped []net.HardwareAddr) netplumb.Fence {
+	f := netplumb.Fence{Boundary: b, Dropped: dropped, Routers: append(routers(ctx, false), routers(ctx, true)...)}
+	list, err := net.Interfaces()
+	if err != nil {
+		return f
+	}
+	for _, i := range list {
+		if i.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if len(i.HardwareAddr) == 6 {
+			f.HostMACs = append(f.HostMACs, i.HardwareAddr)
+		}
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok {
+				if ip, ok := netip.AddrFromSlice(n.IP); ok {
+					f.Host = append(f.Host, ip.Unmap())
 				}
 			}
 		}
 	}
-	return append(out, append(routers(ctx, false), routers(ctx, true)...)...)
+	return f
 }
 
 // routers are the next hops of the host's default IPv4 or IPv6 routes.

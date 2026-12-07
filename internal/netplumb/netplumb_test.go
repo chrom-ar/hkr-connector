@@ -262,7 +262,7 @@ func TestNestedPrefixesAreMergedForNft(t *testing.T) {
 
 func TestProtectedAddressesAreNeitherSentFromNorClaimed(t *testing.T) {
 	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}}
-	rules := Ruleset(Fence{Boundary: b, Protected: []netip.Addr{addr("10.0.0.1"), addr("fe80::1%eth0")}}, "eth0")
+	rules := Ruleset(Fence{Boundary: b, Routers: []netip.Addr{addr("10.0.0.1"), addr("fe80::1%eth0")}}, "eth0")
 	for _, want := range []string{
 		`@ll,96,16 0x0800 @ll,208,32 { 0x0a000001-0x0a000001 } log prefix "hkr-l2 " group 77 drop`,
 		`@ll,96,16 0x0806 @ll,224,32 { 0x0a000001-0x0a000001 } log prefix "hkr-l2 " group 77 drop`,

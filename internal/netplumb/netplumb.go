@@ -93,9 +93,14 @@ func lastAddr(p netip.Prefix) netip.Addr {
 // Fence is what a toolbox's rules enforce.
 type Fence struct {
 	Boundary boundary.Boundary
-	// Protected are the gateway's and the connector host's addresses: the
-	// toolbox may not send from them, nor claim them.
-	Protected []netip.Addr
+	// Host are the connector host's own addresses, on every interface, and
+	// HostMACs its hardware addresses: the toolbox may not reach them, send
+	// from them, nor claim them.
+	Host     []netip.Addr
+	HostMACs []net.HardwareAddr
+	// Routers are the host's default routers: the toolbox may not send
+	// from them, nor claim them.
+	Routers []netip.Addr
 	// Dropped are the excluded hosts' hardware addresses known so far;
 	// later ones arrive with DroppedMACsUpdate.
 	Dropped []net.HardwareAddr
@@ -130,6 +135,9 @@ func Ruleset(f Fence, segmentDev string) string {
 		oifname "eth0" ip6 daddr { fe80::/10, ff02::/16 } accept
 		log prefix "hkr-drop " group %[1]d drop
 	}
+	chain forward {
+		type filter hook forward priority 0; policy drop;
+	}
 }
 `, LogGroup)
 
@@ -154,6 +162,7 @@ func Ruleset(f Fence, segmentDev string) string {
 	fmt.Fprintf(&r, "\t\tether daddr @%s log prefix \"hkr-l2 \" group %d drop\n", macSetName, LogGroup)
 	fmt.Fprintf(&r, "\t\tether saddr @%s log prefix \"hkr-l2 \" group %d drop\n", macSetName, LogGroup)
 	r.WriteString(spoofingRules(f))
+	r.WriteString(hostAndBroadcastRules(f))
 	fmt.Fprintf(&r, "\t\t@ll,96,16 { 0x0806, 0x88cc } counter log group %d accept\n", L2Group)
 	v4allow := append(append([]netip.Prefix{}, v4...), multicast4...)
 	v6allow := append(append([]netip.Prefix{}, v6...), multicast6...)
@@ -188,7 +197,7 @@ func Ruleset(f Fence, segmentDev string) string {
 func spoofingRules(f Fence) string {
 	v4, v6 := byFamily(f.Boundary.Segments)
 	x4, x6 := byFamily(f.Boundary.Excluded)
-	p4, p6 := byFamily(hostPrefixes(f.Protected))
+	p4, p6 := byFamily(hostPrefixes(slices.Concat(f.Host, f.Routers)))
 	never4, never6 := append(x4, p4...), append(x6, p6...)
 	from4 := append(v4, netip.MustParsePrefix("0.0.0.0/32"))
 	from6 := append(v6, netip.MustParsePrefix("fe80::/10"), netip.MustParsePrefix("::/128"))
@@ -215,6 +224,39 @@ func spoofingRules(f Fence) string {
 		rules = append(rules,
 			ip6+" @ll,176,128 { "+ranges(never6)+" }",
 			ip6+" @ll,160,8 58 @ll,432,8 136 @ll,496,128 { "+ranges(never6)+" }")
+	}
+	var r strings.Builder
+	for _, rule := range rules {
+		fmt.Fprintf(&r, "\t\t%s log prefix \"hkr-l2 \" group %d drop\n", rule, LogGroup)
+	}
+	return r.String()
+}
+
+// hostAndBroadcastRules refuse what would reach the connector host itself,
+// by address or hardware address, and a unicast destination in a frame to
+// a group hardware address, which would pass the refusal of an excluded
+// device's MAC.
+func hostAndBroadcastRules(f Fence) string {
+	const ip4, ip6 = "@ll,96,16 0x0800", "@ll,96,16 0x86dd"
+	const group = "@ll,0,8 & 0x01 == 0x01"
+	h4, h6 := byFamily(hostPrefixes(f.Host))
+	v4, _ := byFamily(f.Boundary.Segments)
+	broadcast4 := []netip.Prefix{netip.MustParsePrefix("224.0.0.0/4"), netip.MustParsePrefix("255.255.255.255/32")}
+	for _, seg := range v4 {
+		broadcast4 = append(broadcast4, netip.PrefixFrom(lastAddr(seg), 32))
+	}
+	rules := []string{
+		group + " " + ip4 + " @ll,240,32 != { " + ranges(broadcast4) + " }",
+		group + " " + ip6 + " @ll,304,8 != 0xff",
+	}
+	if len(f.HostMACs) > 0 {
+		rules = append(rules, "ether daddr { "+macList(f.HostMACs)+" }")
+	}
+	if len(h4) > 0 {
+		rules = append(rules, ip4+" @ll,240,32 { "+ranges(h4)+" }")
+	}
+	if len(h6) > 0 {
+		rules = append(rules, ip6+" @ll,304,128 { "+ranges(h6)+" }")
 	}
 	var r strings.Builder
 	for _, rule := range rules {
