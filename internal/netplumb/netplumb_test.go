@@ -127,7 +127,7 @@ func TestTheHostAcceptsOnlyTheListenersFromTheLink(t *testing.T) {
 	for _, want := range []string{
 		"table inet hkr_host",
 		`iifname != "hkr0" ip daddr 100.127.255.0/30 drop`,
-		`iifname "hkr0" tcp dport 8787 accept`,
+		`iifname "hkr0" ip daddr 100.127.255.1 tcp dport 8787 accept`,
 		`iifname "hkr0" ct state established,related accept`,
 		`iifname "hkr0" drop`,
 		"type filter hook forward priority -10; policy accept;",
@@ -162,9 +162,9 @@ func TestExcludedHostsAreRefusedByHardwareAddress(t *testing.T) {
 		`@ll,96,16 0x0806 @ll,224,32 { 0x0a000009-0x0a000009 } log prefix "hkr-l2 " group 77 drop`,
 		`@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 136 @ll,496,128 { 0xfd120000000000000000000000000009-0xfd120000000000000000000000000009 } log prefix "hkr-l2 " group 77 drop`,
 		`type filter hook ingress device "eth0" priority 0; policy accept;`,
-		"@ll,96,16 0x0806 @ll,224,32 { 0x0a000009-0x0a000009 } limit rate 20/second log group 78",
-		"@ll,96,16 0x0800 @ll,208,32 { 0x0a000009-0x0a000009 } limit rate 20/second log group 78",
-		"@ll,96,16 0x86dd @ll,176,128 { 0xfd120000000000000000000000000009-0xfd120000000000000000000000000009 } limit rate 20/second log group 78",
+		"@ll,96,16 0x0806 @ll,224,32 { 0x0a000009-0x0a000009 } update @seen_rate { ether saddr limit rate 20/second } log group 78",
+		"@ll,96,16 0x0800 @ll,208,32 { 0x0a000009-0x0a000009 } update @seen_rate { ether saddr limit rate 20/second } log group 78",
+		"@ll,96,16 0x86dd @ll,176,128 { 0xfd120000000000000000000000000009-0xfd120000000000000000000000000009 } update @seen_rate { ether saddr limit rate 20/second } log group 78",
 	} {
 		if !strings.Contains(rules, want) {
 			t.Fatalf("ruleset lacks %q:\n%s", want, rules)
@@ -216,6 +216,11 @@ func TestDamageControlComesFirstAndIsSampled(t *testing.T) {
 		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x12 == 0x02 limit rate 200/second log group 80",
 		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 1 @ll,272,8 8 limit rate 200/second log group 80",
 		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x12 == 0x12 limit rate 200/second log group 80",
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 17 limit rate 200/second log group 80",
+		"@ll,96,16 0x86dd @ll,160,8 6 @ll,536,8 & 0x12 == 0x02 limit rate 200/second log group 80",
+		"@ll,96,16 0x86dd @ll,160,8 17 limit rate 200/second log group 80",
+		"@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 128 limit rate 200/second log group 80",
+		"@ll,96,16 0x86dd @ll,160,8 6 @ll,536,8 & 0x12 == 0x12 limit rate 200/second log group 80",
 	} {
 		if !strings.Contains(rules, want) {
 			t.Fatalf("ruleset lacks %q:\n%s", want, rules)
@@ -225,12 +230,16 @@ func TestDamageControlComesFirstAndIsSampled(t *testing.T) {
 	if strings.Index(egress, "jump health") > strings.Index(egress, "ether daddr") {
 		t.Fatal("damage control is not the first thing egress does")
 	}
+	// Only what leaves is sampled: a refused packet marks no host as busy.
+	if strings.Index(egress, "log group 80") < strings.LastIndex(egress[:strings.Index(egress, "counter accept")], "drop") {
+		t.Fatal("packets are sampled before the fence refuses them")
+	}
 }
 
 func TestHealthUpdateHaltsAndPaces(t *testing.T) {
-	got := HealthUpdate(
-		[]netip.Addr{netip.MustParseAddr("10.77.0.51")},
-		[]netip.Addr{netip.MustParseAddr("10.77.0.50"), netip.MustParseAddr("fd12::50")}, 50)
+	got := HealthUpdate(Holds{
+		Halted: []netip.Addr{netip.MustParseAddr("10.77.0.51")},
+		Paced:  []netip.Addr{netip.MustParseAddr("10.77.0.50"), netip.MustParseAddr("fd12::50")}, PaceLimit: 50})
 	want := "flush chain netdev hkr_l2 health\n" +
 		"add rule netdev hkr_l2 health @ll,96,16 0x0800 @ll,240,32 0x0a4d0033 log prefix \"hkr-halted \" group 77 drop\n" +
 		"add rule netdev hkr_l2 health @ll,96,16 0x0800 @ll,240,32 0x0a4d0032 limit rate over 50/second drop\n" +
@@ -287,5 +296,41 @@ func TestPickAddressSkipsWhatIsNotUsable(t *testing.T) {
 	got, _ := PickAddress(context.Background(), seg, func(a netip.Addr) bool { return !excluded.Contains(a) }, fakeProber{})
 	if got != addr("10.0.0.247") {
 		t.Fatalf("got %v, an excluded address", got)
+	}
+}
+
+// One host flooding from an excluded address must not use up the log every
+// excluded device's frames share: the limit is per sending MAC.
+func TestSightingsAreLimitedPerSender(t *testing.T) {
+	b := boundary.Boundary{
+		Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")},
+		Excluded: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/32")},
+	}
+	rules := Ruleset(Fence{Boundary: b}, "eth0")
+	for _, want := range []string{
+		"set seen_rate {\n\t\ttype ether_addr; flags dynamic,timeout; timeout 1m; size 4096;\n\t}",
+		"@ll,96,16 0x0800 @ll,208,32 { 0x0a000009-0x0a000009 } update @seen_rate { ether saddr limit rate 20/second } log group 78",
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("ruleset lacks %q:\n%s", want, rules)
+		}
+	}
+}
+
+// Replacing the fence keeps damage control's halts and limits in the same
+// transaction: a halted host is never reachable in between.
+func TestTheFenceCarriesDamageControl(t *testing.T) {
+	b := boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")}}
+	f := Fence{Boundary: b, Holds: Holds{Halted: []netip.Addr{addr("10.77.0.51")}, Paced: []netip.Addr{addr("10.77.0.50")}, PaceLimit: 50}}
+	rules := Replacement(f, "eth0")
+	chain := rules[strings.Index(rules, "chain health {"):]
+	chain = chain[:strings.Index(chain, "}")]
+	for _, want := range []string{
+		`@ll,96,16 0x0800 @ll,240,32 0x0a4d0033 log prefix "hkr-halted " group 77 drop`,
+		"@ll,96,16 0x0800 @ll,240,32 0x0a4d0032 limit rate over 50/second drop",
+	} {
+		if !strings.Contains(chain, want) {
+			t.Fatalf("health chain lacks %q:\n%s", want, chain)
+		}
 	}
 }

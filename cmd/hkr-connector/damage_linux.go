@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,8 @@ type damage struct {
 	client  *tunnel.Client
 	enforce func() boundary.Boundary
 	policy  health.Policy
+	// macOf finds a host's hardware address, nil for none or the gateway's.
+	macOf func(context.Context, netip.Addr) net.HardwareAddr
 
 	mu      sync.Mutex
 	run     *damageRun
@@ -46,6 +49,9 @@ type damageRun struct {
 	handshakes *health.Handshakes
 	kick       chan struct{}
 	cancel     context.CancelFunc
+
+	macMu sync.Mutex
+	macs  map[netip.Addr]net.HardwareAddr // of hosts halted so far
 }
 
 func newDamage(client *tunnel.Client, enforced func() boundary.Boundary) *damage {
@@ -68,6 +74,7 @@ func (d *damage) start(ctx context.Context, pid int, runID string) {
 		targets:    health.NewTargets(maxProbed),
 		handshakes: health.NewHandshakes(),
 		kick:       make(chan struct{}, 1),
+		macs:       map[netip.Addr]net.HardwareAddr{},
 	}
 	d.mu.Lock()
 	d.run = r
@@ -174,17 +181,38 @@ func (d *damage) probeAll(ctx context.Context, r *damageRun) {
 
 // apply puts the run's paced and halted hosts in the toolbox's fence.
 func (d *damage) apply(ctx context.Context, r *damageRun) {
-	err := netplumb.UpdateHealth(ctx, r.pid, r.monitor.InState(health.Halted), r.monitor.InState(health.Paced), d.policy.PaceLimit)
+	halted := r.monitor.InState(health.Halted)
+	r.macMu.Lock()
+	haltedMACs(halted, r.macs, func(a netip.Addr) net.HardwareAddr {
+		if d.macOf == nil {
+			return nil
+		}
+		return d.macOf(ctx, a)
+	})
+	r.macMu.Unlock()
+	err := netplumb.UpdateHealth(ctx, r.pid, d.holdsOf(r))
 	if err != nil {
 		slog.Error("could not pace or halt a degrading host", "error", err)
 	}
 }
 
-// reapply restores damage control's rules after the fence was replaced.
-func (d *damage) reapply(ctx context.Context) {
-	if r := d.current(); r != nil {
-		d.apply(ctx, r)
+// holds is what the run holds the toolbox to, for a fence that replaces
+// the running one.
+func (d *damage) holds() netplumb.Holds {
+	r := d.current()
+	if r == nil {
+		return netplumb.Holds{PaceLimit: d.policy.PaceLimit}
 	}
+	return d.holdsOf(r)
+}
+
+// holdsOf is r's holds, with the hardware addresses found so far.
+func (d *damage) holdsOf(r *damageRun) netplumb.Holds {
+	halted := r.monitor.InState(health.Halted)
+	r.macMu.Lock()
+	macs := haltedMACs(halted, r.macs, func(netip.Addr) net.HardwareAddr { return nil })
+	r.macMu.Unlock()
+	return netplumb.Holds{Halted: halted, HaltedMACs: macs, Paced: r.monitor.InState(health.Paced), PaceLimit: d.policy.PaceLimit}
 }
 
 // report sends items to HKr. One that cannot go now is not lost: every

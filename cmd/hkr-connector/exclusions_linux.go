@@ -50,9 +50,9 @@ type exclusions struct {
 	// applying serializes fence updates, so an older one never lands
 	// after a newer one.
 	applying sync.Mutex
-	// refenced runs after the whole fence was replaced, for the rules
-	// others keep in it.
-	refenced func(context.Context)
+	// holds is damage control's halted and paced hosts and their limit,
+	// written into a replaced fence in the same transaction.
+	holds func() netplumb.Holds
 	// unfenced stops the toolbox when its fence could not be updated: it
 	// may not go on under rules the customer has narrowed.
 	unfenced func(context.Context)
@@ -84,7 +84,11 @@ func (e *exclusions) Dropped() []net.HardwareAddr {
 }
 
 func (e *exclusions) fence(ctx context.Context) netplumb.Fence {
-	return hostFence(ctx, e.scope.Enforced(), e.Dropped())
+	f := hostFence(ctx, e.scope.Enforced(), e.Dropped())
+	if e.holds != nil {
+		f.Holds = e.holds()
+	}
+	return f
 }
 
 // Reason is why the fence refused a packet, as HKr shows it.
@@ -138,43 +142,35 @@ func (e *exclusions) learn(ctx context.Context, found ...boundary.Neighbour) {
 // refence reinstalls the running toolbox's whole fence for the enforced
 // scope.
 func (e *exclusions) refence(ctx context.Context) {
-	done := e.update(ctx, "replace the fence", func(ctx context.Context, pid int) error {
+	e.update(ctx, "replace the fence", func(ctx context.Context, pid int) error {
 		return netplumb.Refence(ctx, pid, e.fence(ctx))
 	})
-	if done && e.refenced != nil {
-		e.refenced(ctx)
-	}
 }
 
 // apply puts the current set in the running toolbox's fence.
 func (e *exclusions) apply(ctx context.Context) {
-	_ = e.update(ctx, "refuse an excluded host's hardware address", func(ctx context.Context, pid int) error {
+	e.update(ctx, "refuse an excluded host's hardware address", func(ctx context.Context, pid int) error {
 		return netplumb.UpdateDroppedMACs(ctx, pid, e.Dropped())
 	})
 }
 
-// update changes the running toolbox's fence, or stops the toolbox. It
-// reports whether the change is in.
-func (e *exclusions) update(ctx context.Context, what string, change func(context.Context, int) error) bool {
+// update changes the running toolbox's fence, or stops the toolbox.
+func (e *exclusions) update(ctx context.Context, what string, change func(context.Context, int) error) {
 	e.applying.Lock()
 	defer e.applying.Unlock()
 	e.mu.Lock()
 	pid := e.pid
 	e.mu.Unlock()
 	if pid == 0 {
-		return false
+		return
 	}
 	err := tryThrice(ctx, time.Second, func(ctx context.Context) error { return change(ctx, pid) })
-	if err == nil {
-		return true
-	}
-	if ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil {
 		slog.Error("could not "+what+"; stopping the toolbox", "error", err)
 		if e.unfenced != nil {
 			e.unfenced(context.WithoutCancel(ctx))
 		}
 	}
-	return false
 }
 
 // refresh reads the host's neighbour table and, when due, probes the small

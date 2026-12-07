@@ -30,8 +30,9 @@ const pendingFor = 5 * time.Second
 // maxPending caps the SYNs remembered, against a fast scan.
 const maxPending = 65536
 
-// Handshakes reads the toolbox's sampled packets (options-free IPv4 from the
-// network header on), and times each sampled SYN to its SYN-ACK.
+// Handshakes reads the toolbox's sampled packets (options-free IPv4 or
+// IPv6, from the network header on), and times each sampled SYN to its
+// SYN-ACK.
 type Handshakes struct {
 	mu      sync.Mutex
 	pending map[flow]time.Time
@@ -42,17 +43,22 @@ func NewHandshakes() *Handshakes {
 	return &Handshakes{pending: map[flow]time.Time{}}
 }
 
-// Out reads a SYN or echo request the toolbox sent.
+// Out reads what the toolbox sent that marks a host as worked on: a TCP
+// SYN, a UDP datagram or an echo request, over IPv4 or IPv6.
 func (h *Handshakes) Out(p []byte, at time.Time) (Sample, bool) {
-	proto, _, dst, ok := ipv4Header(p)
+	proto, _, dst, l4, ok := network(p)
 	if !ok {
 		return Sample{}, false
 	}
 	switch proto {
-	case 1:
+	case 1, 17:
 		return Sample{Host: dst}, true
+	case 58:
+		if len(l4) > 0 && l4[0] == 128 {
+			return Sample{Host: dst}, true
+		}
 	case 6:
-		local, port, flags, ok := tcp(p)
+		local, port, flags, ok := tcp(l4)
 		if !ok || flags&0x12 != 0x02 {
 			return Sample{}, false
 		}
@@ -71,11 +77,11 @@ func (h *Handshakes) Out(p []byte, at time.Time) (Sample, bool) {
 
 // In reads a SYN-ACK back. The port answered, so it is open.
 func (h *Handshakes) In(p []byte, at time.Time) (Sample, bool) {
-	proto, src, _, ok := ipv4Header(p)
+	proto, src, _, l4, ok := network(p)
 	if !ok || proto != 6 {
 		return Sample{}, false
 	}
-	port, local, flags, ok := tcp(p)
+	port, local, flags, ok := tcp(l4)
 	if !ok || flags&0x12 != 0x12 {
 		return Sample{}, false
 	}
@@ -108,20 +114,24 @@ func (h *Handshakes) Expire(now time.Time) {
 	h.expire(now)
 }
 
-func ipv4Header(p []byte) (proto byte, src, dst netip.Addr, ok bool) {
-	if len(p) < 20 || p[0] != 0x45 {
-		return 0, netip.Addr{}, netip.Addr{}, false
+// network reads an options-free IPv4 header, or an IPv6 one with no
+// extension header, and what follows it.
+func network(p []byte) (proto byte, src, dst netip.Addr, l4 []byte, ok bool) {
+	switch {
+	case len(p) >= 20 && p[0] == 0x45:
+		return p[9], netip.AddrFrom4([4]byte(p[12:16])), netip.AddrFrom4([4]byte(p[16:20])), p[20:], true
+	case len(p) >= 40 && p[0]>>4 == 6:
+		return p[6], netip.AddrFrom16([16]byte(p[8:24])), netip.AddrFrom16([16]byte(p[24:40])), p[40:], true
 	}
-	return p[9], netip.AddrFrom4([4]byte(p[12:16])), netip.AddrFrom4([4]byte(p[16:20])), true
+	return 0, netip.Addr{}, netip.Addr{}, nil, false
 }
 
-// tcp reads the source port, destination port and flags after an
-// options-free IPv4 header.
-func tcp(p []byte) (src, dst uint16, flags byte, ok bool) {
-	if len(p) < 20+14 {
+// tcp reads a TCP header's source port, destination port and flags.
+func tcp(l4 []byte) (src, dst uint16, flags byte, ok bool) {
+	if len(l4) < 14 {
 		return 0, 0, 0, false
 	}
-	return binary.BigEndian.Uint16(p[20:22]), binary.BigEndian.Uint16(p[22:24]), p[33], true
+	return binary.BigEndian.Uint16(l4[0:2]), binary.BigEndian.Uint16(l4[2:4]), l4[13], true
 }
 
 // busyFor is how long a host stays probed after the toolbox last hit it,

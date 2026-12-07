@@ -18,6 +18,8 @@ import (
 
 	"github.com/mdlayher/arp"
 	"golang.org/x/sys/unix"
+
+	"github.com/chrom-ar/hkr-connector/internal/neighbours"
 )
 
 // Plan is one toolbox's network.
@@ -116,17 +118,26 @@ func notOurNamespace(pid int) error {
 
 // Refence replaces the running toolbox's rules with f's.
 func Refence(ctx context.Context, pid int, f Fence) error {
+	if err := notOurNamespace(pid); err != nil {
+		return err
+	}
 	return run(ctx, []byte(Replacement(f, "eth0")), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-f", "-")
 }
 
 // UpdateHealth replaces damage control's rules in the toolbox of pid.
-func UpdateHealth(ctx context.Context, pid int, halted, paced []netip.Addr, limit int) error {
-	return run(ctx, []byte(HealthUpdate(halted, paced, limit)), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-f", "-")
+func UpdateHealth(ctx context.Context, pid int, h Holds) error {
+	if err := notOurNamespace(pid); err != nil {
+		return err
+	}
+	return run(ctx, []byte(HealthUpdate(h)), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-f", "-")
 }
 
 // UpdateDroppedMACs replaces the hardware addresses the toolbox of pid may
 // not reach.
 func UpdateDroppedMACs(ctx context.Context, pid int, macs []net.HardwareAddr) error {
+	if err := notOurNamespace(pid); err != nil {
+		return err
+	}
 	return run(ctx, []byte(DroppedMACsUpdate(macs)), "nsenter", "-t", strconv.Itoa(pid), "-n", "nft", "-f", "-")
 }
 
@@ -210,10 +221,23 @@ func (a ARP) Answers(_ context.Context, addr netip.Addr) (bool, error) {
 		return false, err
 	}
 	defer c.Close()
-	for i := 0; i < 3; i++ {
-		_ = c.SetDeadline(time.Now().Add(200 * time.Millisecond))
-		if _, err := c.Resolve(addr); err == nil {
-			return true, nil
+	for range 3 {
+		if err := c.Request(addr); err != nil {
+			return false, err
+		}
+		_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		for {
+			p, _, err := c.Read()
+			if err != nil {
+				// A malformed packet from a LAN host is not "no answer".
+				if neighbours.ReadAgain(err) {
+					continue
+				}
+				break
+			}
+			if p.Operation == arp.OperationReply && p.SenderIP == addr {
+				return true, nil
+			}
 		}
 	}
 	return false, nil

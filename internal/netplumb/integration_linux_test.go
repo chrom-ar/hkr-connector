@@ -568,7 +568,7 @@ func TestAHaltedHostIsOutOfReachUntilReleased(t *testing.T) {
 	}()
 	time.Sleep(300 * time.Millisecond)
 
-	if err := UpdateHealth(ctx, pid, []netip.Addr{tgt}, nil, 50); err != nil {
+	if err := UpdateHealth(ctx, pid, Holds{Halted: []netip.Addr{tgt}, PaceLimit: 50}); err != nil {
 		t.Fatal(err)
 	}
 	if toolbox(pid, "ping", "-c1", "-W1", target).Run() == nil {
@@ -590,7 +590,7 @@ func TestAHaltedHostIsOutOfReachUntilReleased(t *testing.T) {
 		t.Fatal("refusing a halted host was never logged")
 	}
 
-	if err := UpdateHealth(ctx, pid, nil, nil, 50); err != nil {
+	if err := UpdateHealth(ctx, pid, Holds{PaceLimit: 50}); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := toolbox(pid, "ping", "-c1", "-W2", target).CombinedOutput(); err != nil {
@@ -600,7 +600,7 @@ func TestAHaltedHostIsOutOfReachUntilReleased(t *testing.T) {
 
 func TestAPacedHostGetsOnlyItsLimit(t *testing.T) {
 	pid := lab(t)
-	if err := UpdateHealth(context.Background(), pid, nil, []netip.Addr{netip.MustParseAddr(target)}, 50); err != nil {
+	if err := UpdateHealth(context.Background(), pid, Holds{Paced: []netip.Addr{netip.MustParseAddr(target)}, PaceLimit: 50}); err != nil {
 		t.Fatal(err)
 	}
 	_, before := counted(t, "tgt")

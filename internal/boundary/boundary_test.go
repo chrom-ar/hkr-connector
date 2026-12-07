@@ -198,3 +198,24 @@ func TestOnlyKeepsTheNamedInterfaces(t *testing.T) {
 		t.Fatalf("no names kept %v, want every interface", got)
 	}
 }
+
+// Carrier-grade NAT space can be an ISP's link to its other subscribers:
+// it is a segment only on an interface the operator named.
+func TestCGNATIsASegmentOnlyOnANamedInterface(t *testing.T) {
+	list := []Iface{{Name: "eth0", Up: true, Addrs: []netip.Prefix{p("100.72.4.9/22"), p("10.0.0.23/24")}}}
+	if got := Discover(list, nil).Segments; !reflect.DeepEqual(got, []netip.Prefix{p("10.0.0.0/24")}) {
+		t.Fatalf("by default %v", got)
+	}
+	if got := DiscoverNamed(list, nil).Segments; !reflect.DeepEqual(got, []netip.Prefix{p("10.0.0.0/24"), p("100.72.4.0/22")}) {
+		t.Fatalf("on a named interface %v", got)
+	}
+}
+
+// The fence always lets link-local IPv6 out, so an exclusion there is kept
+// though no segment holds it.
+func TestALinkLocalExclusionIsKept(t *testing.T) {
+	b := Discover(ifaces(), []netip.Prefix{p("fe80::9/128")})
+	if !reflect.DeepEqual(b.Excluded, []netip.Prefix{p("fe80::9/128")}) {
+		t.Fatalf("excluded %v", b.Excluded)
+	}
+}

@@ -52,7 +52,6 @@ func TestIgnoresWhatIsNotASample(t *testing.T) {
 	h := NewHandshakes()
 	for name, p := range map[string][]byte{
 		"ack":     ipPacket(6, toolboxAddr, far, tcpSegment(40000, 443, 0x10)),
-		"udp":     ipPacket(17, toolboxAddr, far, make([]byte, 8)),
 		"options": append([]byte{0x46}, make([]byte, 40)...),
 		"runt":    {0x45, 0},
 	} {
@@ -105,5 +104,47 @@ func TestMeasureCountsARefusedConnectAsAnAnswer(t *testing.T) {
 	p := Measure(context.Background(), ProbeTarget{Host: netip.MustParseAddr("127.0.0.1"), Port: port})
 	if !p.OK || p.RTT <= 0 {
 		t.Fatalf("probe %+v", p)
+	}
+}
+
+var (
+	toolbox6 = netip.MustParseAddr("fd77::200")
+	far6     = netip.MustParseAddr("fd77::50")
+)
+
+func ip6Packet(next byte, src, dst netip.Addr, payload []byte) []byte {
+	p := make([]byte, 40, 40+len(payload))
+	p[0], p[6] = 0x60, next
+	binary.BigEndian.PutUint16(p[4:], uint16(len(payload)))
+	copy(p[8:24], src.AsSlice())
+	copy(p[24:40], dst.AsSlice())
+	return append(p, payload...)
+}
+
+// A host the toolbox floods over UDP, or works on over IPv6, is watched
+// like one it hits with TCP SYNs over IPv4.
+func TestUDPAndIPv6CountAsWork(t *testing.T) {
+	h := NewHandshakes()
+	for name, c := range map[string]struct {
+		packet []byte
+		host   netip.Addr
+		port   uint16
+	}{
+		"udp":   {ipPacket(17, toolboxAddr, far, make([]byte, 8)), far, 0},
+		"udp6":  {ip6Packet(17, toolbox6, far6, make([]byte, 8)), far6, 0},
+		"syn6":  {ip6Packet(6, toolbox6, far6, tcpSegment(40000, 443, 0x02)), far6, 443},
+		"echo6": {ip6Packet(58, toolbox6, far6, []byte{128, 0, 0, 0}), far6, 0},
+	} {
+		s, ok := h.Out(c.packet, t0)
+		if !ok || s.Host != c.host || s.Port != c.port {
+			t.Errorf("%s: %+v %v", name, s, ok)
+		}
+	}
+	if _, ok := h.Out(ip6Packet(58, toolbox6, far6, []byte{135, 0, 0, 0}), t0); ok {
+		t.Error("neighbour discovery counted as work")
+	}
+	in, ok := h.In(ip6Packet(6, far6, toolbox6, tcpSegment(443, 40000, 0x12)), t0.Add(30*time.Millisecond))
+	if !ok || in.Host != far6 || in.Handshake != 30*time.Millisecond {
+		t.Fatalf("SYN-ACK over IPv6: %+v %v", in, ok)
 	}
 }

@@ -101,9 +101,21 @@ type Fence struct {
 	// Routers are the host's default routers: the toolbox may not send
 	// from them, nor claim them.
 	Routers []netip.Addr
+	// Holds is damage control's, kept in a replaced fence.
+	Holds Holds
 	// Dropped are the excluded hosts' hardware addresses known so far;
 	// later ones arrive with DroppedMACsUpdate.
 	Dropped []net.HardwareAddr
+}
+
+// Holds is what damage control holds the toolbox to: halted hosts refused,
+// by address and hardware address, and paced ones held to PaceLimit
+// packets a second each.
+type Holds struct {
+	Halted     []netip.Addr
+	HaltedMACs []net.HardwareAddr
+	Paced      []netip.Addr
+	PaceLimit  int
 }
 
 // Ruleset is the nftables text installed in the toolbox's namespace.
@@ -148,15 +160,17 @@ func Ruleset(f Fence, segmentDev string) string {
 	// which could carry traffic off the segment, are refused.
 	r.WriteString("table netdev hkr_l2 {\n")
 	r.WriteString(macSet(dropped))
-	r.WriteString("\tchain health {\n\t}\n")
+	r.WriteString("\tset seen_rate {\n\t\ttype ether_addr; flags dynamic,timeout; timeout 1m; size 4096;\n\t}\n")
+	r.WriteString("\tchain health {\n")
+	for _, rule := range healthRules(f.Holds) {
+		r.WriteString("\t\t" + rule + "\n")
+	}
+	r.WriteString("\t}\n")
 	fmt.Fprintf(&r, "\tchain egress {\n"+
 		"\t\ttype filter hook egress device %q priority 0; policy drop;\n", segmentDev)
 	// Damage control first: whatever socket sent it, nothing reaches a
 	// halted host, nor a paced one faster than its limit.
 	r.WriteString("\t\tjump health\n")
-	// Options-free IPv4: a TCP SYN without ACK, an ICMP echo request.
-	fmt.Fprintf(&r, "\t\t@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x12 == 0x02 limit rate %d/second log group %d\n", sampleRate, HealthGroup)
-	fmt.Fprintf(&r, "\t\t@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 1 @ll,272,8 8 limit rate %d/second log group %d\n", sampleRate, HealthGroup)
 	// An excluded host is refused by hardware address too, which reaches it
 	// at addresses no exclusion names (IPv6 link-local).
 	fmt.Fprintf(&r, "\t\tether daddr @%s log prefix \"hkr-l2 \" group %d drop\n", macSetName, LogGroup)
@@ -169,10 +183,11 @@ func Ruleset(f Fence, segmentDev string) string {
 	if len(x4) > 0 {
 		fmt.Fprintf(&r, "\t\t@ll,96,16 0x0800 @ll,240,32 { %s } log prefix \"hkr-l2 \" group %d drop\n", ranges(x4), LogGroup)
 	}
-	fmt.Fprintf(&r, "\t\t@ll,96,16 0x0800 @ll,240,32 { %s } counter accept\n", ranges(v4allow))
 	if len(x6) > 0 {
 		fmt.Fprintf(&r, "\t\t@ll,96,16 0x86dd @ll,304,128 { %s } log prefix \"hkr-l2 \" group %d drop\n", ranges(x6), LogGroup)
 	}
+	r.WriteString(samplingRules())
+	fmt.Fprintf(&r, "\t\t@ll,96,16 0x0800 @ll,240,32 { %s } counter accept\n", ranges(v4allow))
 	fmt.Fprintf(&r, "\t\t@ll,96,16 0x86dd @ll,304,128 { %s } accept\n", ranges(v6allow))
 	fmt.Fprintf(&r, "\t\tcounter log prefix \"hkr-l2 \" group %d drop\n\t}\n", LogGroup)
 	r.WriteString(ingressChain(segmentDev, x4, x6))
@@ -186,6 +201,24 @@ func Ruleset(f Fence, segmentDev string) string {
 		"\t\t@ll,96,16 0x0806 @ll,224,32 0x647fff02 @ll,304,32 0x647fff01 accept\n"+
 		"\t\t@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,240,32 0x647fff01 @ll,288,16 8787 accept\n"+
 		"\t\tcounter log prefix \"hkr-link \" group %d drop\n\t}\n}\n", LogGroup)
+	return r.String()
+}
+
+// samplingRules log, rate-limited, what tells damage control which hosts
+// the toolbox works on: TCP SYNs, UDP and echo requests, over IPv4 and
+// IPv6. They come after every refusal, so only what leaves is sampled.
+func samplingRules() string {
+	var r strings.Builder
+	for _, rule := range []string{
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x12 == 0x02",
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 1 @ll,272,8 8",
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 17",
+		"@ll,96,16 0x86dd @ll,160,8 6 @ll,536,8 & 0x12 == 0x02",
+		"@ll,96,16 0x86dd @ll,160,8 17",
+		"@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 128",
+	} {
+		fmt.Fprintf(&r, "\t\t%s limit rate %d/second log group %d\n", rule, sampleRate, HealthGroup)
+	}
 	return r.String()
 }
 
@@ -314,12 +347,16 @@ func ingressChain(segmentDev string, x4, x6 []netip.Prefix) string {
 	var r strings.Builder
 	fmt.Fprintf(&r, "\tchain ingress {\n\t\ttype filter hook ingress device %q priority 0; policy accept;\n", segmentDev)
 	fmt.Fprintf(&r, "\t\t@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x12 == 0x12 limit rate %d/second log group %d\n", sampleRate, HealthGroup)
+	fmt.Fprintf(&r, "\t\t@ll,96,16 0x86dd @ll,160,8 6 @ll,536,8 & 0x12 == 0x12 limit rate %d/second log group %d\n", sampleRate, HealthGroup)
+	// Per sending MAC: one host flooding from an excluded address must not
+	// use up what every excluded device's frames share.
+	const perSender = "update @seen_rate { ether saddr limit rate 20/second }"
 	if len(x4) > 0 {
-		fmt.Fprintf(&r, "\t\t@ll,96,16 0x0806 @ll,224,32 { %s } limit rate 20/second log group %d\n", ranges(x4), SeenGroup)
-		fmt.Fprintf(&r, "\t\t@ll,96,16 0x0800 @ll,208,32 { %s } limit rate 20/second log group %d\n", ranges(x4), SeenGroup)
+		fmt.Fprintf(&r, "\t\t@ll,96,16 0x0806 @ll,224,32 { %s } %s log group %d\n", ranges(x4), perSender, SeenGroup)
+		fmt.Fprintf(&r, "\t\t@ll,96,16 0x0800 @ll,208,32 { %s } %s log group %d\n", ranges(x4), perSender, SeenGroup)
 	}
 	if len(x6) > 0 {
-		fmt.Fprintf(&r, "\t\t@ll,96,16 0x86dd @ll,176,128 { %s } limit rate 20/second log group %d\n", ranges(x6), SeenGroup)
+		fmt.Fprintf(&r, "\t\t@ll,96,16 0x86dd @ll,176,128 { %s } %s log group %d\n", ranges(x6), perSender, SeenGroup)
 	}
 	r.WriteString("\t}\n")
 	return r.String()
@@ -334,19 +371,30 @@ func Replacement(f Fence, segmentDev string) string {
 		Ruleset(f, segmentDev)
 }
 
-// HealthUpdate replaces damage control's rules in one transaction: halted
-// hosts are refused, and logged as such; paced ones are held to limit
-// packets per second each.
-func HealthUpdate(halted, paced []netip.Addr, limit int) string {
+// HealthUpdate replaces damage control's rules in one transaction.
+func HealthUpdate(h Holds) string {
 	var r strings.Builder
 	r.WriteString("flush chain netdev hkr_l2 health\n")
-	for _, a := range halted {
-		fmt.Fprintf(&r, "add rule netdev hkr_l2 health %s log prefix \"hkr-halted \" group %d drop\n", match(a), LogGroup)
-	}
-	for _, a := range paced {
-		fmt.Fprintf(&r, "add rule netdev hkr_l2 health %s limit rate over %d/second drop\n", match(a), limit)
+	for _, rule := range healthRules(h) {
+		r.WriteString("add rule netdev hkr_l2 health " + rule + "\n")
 	}
 	return r.String()
+}
+
+// healthRules refuse halted hosts, logged as such, and hold paced ones to
+// their limit.
+func healthRules(h Holds) []string {
+	var out []string
+	for _, a := range h.Halted {
+		out = append(out, fmt.Sprintf("%s log prefix \"hkr-halted \" group %d drop", match(a), LogGroup))
+	}
+	if len(h.HaltedMACs) > 0 {
+		out = append(out, fmt.Sprintf("ether daddr { %s } log prefix \"hkr-halted \" group %d drop", macList(h.HaltedMACs), LogGroup))
+	}
+	for _, a := range h.Paced {
+		out = append(out, fmt.Sprintf("%s limit rate over %d/second drop", match(a), h.PaceLimit))
+	}
+	return out
 }
 
 // match is a raw link-layer match on a's destination address.
@@ -376,7 +424,7 @@ func HostRuleset() string {
 	chain input {
 		type filter hook input priority -10; policy accept;
 		iifname != "hkr0" ip daddr 100.127.255.0/30 drop
-		iifname "hkr0" tcp dport 8787 accept
+		iifname "hkr0" ip daddr 100.127.255.1 tcp dport 8787 accept
 		iifname "hkr0" ct state established,related accept
 		iifname "hkr0" drop
 	}

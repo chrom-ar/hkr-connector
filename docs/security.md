@@ -7,7 +7,10 @@ network. The code here is all there is, so you can check every line of it.
 ## What it can reach
 
 - Every private network the machine is on, unless you name the interfaces
-  to use (`run --interface`). HKr shows the list before any test.
+  to use (`run --interface`). HKr shows the list before any test. Shared
+  carrier-grade NAT space (100.64.0.0/10) counts only on an interface you
+  name. During a test the list can only shrink, whatever addresses the
+  machine is given meanwhile.
 - Never what you excluded, and never the internet.
 - The toolbox is fenced by firewall rules in its own network namespace,
   which it has no permission to change. Whatever they refuse is reported to

@@ -7,11 +7,14 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chrom-ar/hkr-connector/internal/boundary"
 )
 
 // broadcasts counts, in the target's namespace, the broadcast frames the
@@ -117,5 +120,43 @@ func TestTeardownRemovesEveryLinkApplyMakes(t *testing.T) {
 		if try("ip", "link", "show", link) == nil {
 			t.Errorf("%s survived Teardown", link)
 		}
+	}
+}
+
+// A fence update aimed at a toolbox that has ended, whose number a host
+// process now has, changes nothing on the host.
+func TestUpdatesRefuseTheHostsOwnNamespace(t *testing.T) {
+	lab(t)
+	self := os.Getpid()
+	b := Fence{Boundary: boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")}}}
+	for name, err := range map[string]error{
+		"refence": Refence(context.Background(), self, b),
+		"health":  UpdateHealth(context.Background(), self, Holds{PaceLimit: 50}),
+		"macs":    UpdateDroppedMACs(context.Background(), self, nil),
+	} {
+		if err == nil {
+			t.Errorf("%s went into the host's namespace", name)
+		}
+	}
+	if try("nft", "list", "table", "inet", "hkr") == nil {
+		t.Fatal("the toolbox's rules were installed on the host")
+	}
+}
+
+// A halted host is refused by its hardware address too, so the toolbox
+// cannot go on at another of its addresses.
+func TestAHaltedHostIsRefusedByHardwareAddress(t *testing.T) {
+	pid := lab(t)
+	a := countArrivals(t, pid)
+	other := to(ipv4(self4, 17, nil, udp(40000, 9)), "10.77.0.77")
+	if !a.arrives(etherIPv4, other) {
+		t.Fatal("a frame to the target's MAC was refused; the test proves nothing")
+	}
+	tgt := macOf(t, "tgt", "tgt0")
+	if err := UpdateHealth(context.Background(), pid, Holds{Halted: []netip.Addr{netip.MustParseAddr(target)}, HaltedMACs: []net.HardwareAddr{tgt}, PaceLimit: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if a.arrives(etherIPv4, to(ipv4(self4, 17, nil, udp(40000, 9)), "10.77.0.77")) {
+		t.Fatal("reached a halted host at another address")
 	}
 }

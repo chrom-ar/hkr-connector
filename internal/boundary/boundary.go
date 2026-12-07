@@ -20,10 +20,16 @@ var private = []netip.Prefix{
 	netip.MustParsePrefix("10.0.0.0/8"),
 	netip.MustParsePrefix("172.16.0.0/12"),
 	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("fc00::/7"),
 }
+
+// cgnat is carrier-grade NAT space: on a machine behind such an ISP, the
+// ISP's other subscribers. It is a segment only on a named interface.
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// linkLocal6 is always reachable from the toolbox, segment or not.
+var linkLocal6 = netip.MustParsePrefix("fe80::/10")
 
 // Not customer segments: container bridges and overlay networks, VPNs, and
 // the connector's own link.
@@ -45,9 +51,19 @@ type Boundary struct {
 }
 
 // Discover computes the boundary from the host's interfaces and the
-// customer's exclusions. Exclusions outside every segment are dropped:
-// nothing outside the boundary is reachable anyway.
+// customer's exclusions. Exclusions outside every segment, and outside
+// link-local IPv6, are dropped: nothing else is reachable anyway.
 func Discover(ifaces []Iface, exclusions []netip.Prefix) Boundary {
+	return discover(ifaces, exclusions, false)
+}
+
+// DiscoverNamed is Discover on interfaces the operator named, where
+// carrier-grade NAT space counts as a segment too.
+func DiscoverNamed(ifaces []Iface, exclusions []netip.Prefix) Boundary {
+	return discover(ifaces, exclusions, true)
+}
+
+func discover(ifaces []Iface, exclusions []netip.Prefix, named bool) Boundary {
 	var b Boundary
 	for _, i := range ifaces {
 		if !i.Up || i.Loopback || skipped.MatchString(i.Name) {
@@ -56,7 +72,8 @@ func Discover(ifaces []Iface, exclusions []netip.Prefix) Boundary {
 		found := false
 		for _, a := range i.Addrs {
 			seg := a.Masked()
-			if !isPrivate(seg) || seg.Overlaps(LinkNet) || slices.Contains(b.Segments, seg) {
+			private := isPrivate(seg) || named && cgnat.Contains(seg.Addr()) && seg.Bits() >= cgnat.Bits()
+			if !private || seg.Overlaps(LinkNet) || slices.Contains(b.Segments, seg) {
 				continue
 			}
 			b.Segments = append(b.Segments, seg)
@@ -77,11 +94,8 @@ func Discover(ifaces []Iface, exclusions []netip.Prefix) Boundary {
 		return x.Addr().Compare(y.Addr())
 	})
 	for _, e := range exclusions {
-		for _, s := range b.Segments {
-			if s.Overlaps(e) {
-				b.Excluded = append(b.Excluded, e.Masked())
-				break
-			}
+		if e.Overlaps(linkLocal6) || slices.ContainsFunc(b.Segments, e.Overlaps) {
+			b.Excluded = append(b.Excluded, e.Masked())
 		}
 	}
 	return b

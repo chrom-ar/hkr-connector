@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -142,5 +143,28 @@ func TestTheToolboxStopsPastItsDiskLimit(t *testing.T) {
 	case <-stopped:
 		t.Fatal("stopped twice")
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// A halted host's hardware address is asked for once, and kept; one that
+// cannot be found, or is the gateway's, is not refused.
+func TestHaltedHostsAreRefusedByTheirMACOnce(t *testing.T) {
+	asked := 0
+	resolve := func(a netip.Addr) net.HardwareAddr {
+		asked++
+		if a == netip.MustParseAddr("10.0.0.51") {
+			return hw("aa:00:00:00:00:51")
+		}
+		return nil
+	}
+	known := map[netip.Addr]net.HardwareAddr{}
+	halted := []netip.Addr{netip.MustParseAddr("10.0.0.51"), netip.MustParseAddr("10.0.0.52")}
+	got := haltedMACs(halted, known, resolve)
+	if !reflect.DeepEqual(got, []net.HardwareAddr{hw("aa:00:00:00:00:51")}) {
+		t.Fatalf("got %v", got)
+	}
+	haltedMACs(halted, known, resolve)
+	if asked != 3 {
+		t.Fatalf("asked %d times; the found one should be kept", asked)
 	}
 }

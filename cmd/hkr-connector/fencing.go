@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -101,4 +102,23 @@ func stopWhenOver(ctx context.Context, limit int64, every time.Duration, used fu
 			stop(ctx)
 		}
 	}
+}
+
+// haltedMACs are the hardware addresses of the halted hosts, so the fence
+// refuses them at addresses damage control does not watch. A found one is
+// kept in known; one not found is asked for again next time.
+func haltedMACs(halted []netip.Addr, known map[netip.Addr]net.HardwareAddr, resolve func(netip.Addr) net.HardwareAddr) []net.HardwareAddr {
+	var out []net.HardwareAddr
+	for _, a := range halted {
+		mac, ok := known[a]
+		if !ok {
+			if mac = resolve(a); mac != nil {
+				known[a] = mac
+			}
+		}
+		if mac != nil && !slices.ContainsFunc(out, func(m net.HardwareAddr) bool { return bytes.Equal(m, mac) }) {
+			out = append(out, mac)
+		}
+	}
+	return out
 }

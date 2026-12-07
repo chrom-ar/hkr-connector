@@ -26,6 +26,10 @@ type Scope struct {
 	// running are the exclusions in force on the run in progress: every
 	// one requested since it started.
 	running []netip.Prefix
+	// segments are the run's when it started: the host's addresses come
+	// from DHCP and router advertisements, which any LAN host can send, so
+	// a run never gains a segment, nor a wider one.
+	segments []netip.Prefix
 }
 
 // New starts from requested, the exclusions HKr last sent.
@@ -52,9 +56,31 @@ func (s *Scope) Enforced() boundary.Boundary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.inRun {
-		return s.discover(s.running)
+		b := s.discover(s.running)
+		b.Segments = within(b.Segments, s.segments)
+		return b
 	}
 	return s.discover(parse(s.requested))
+}
+
+// within is what of now lies inside the segments a run started with.
+func within(now, start []netip.Prefix) []netip.Prefix {
+	var out []netip.Prefix
+	for _, p := range now {
+		for _, q := range start {
+			if !p.Overlaps(q) {
+				continue
+			}
+			narrower := p
+			if q.Bits() > p.Bits() {
+				narrower = q
+			}
+			if !slices.Contains(out, narrower) {
+				out = append(out, narrower)
+			}
+		}
+	}
+	return out
 }
 
 // BeginRun fixes the boundary of a run starting now.
@@ -63,7 +89,9 @@ func (s *Scope) BeginRun() boundary.Boundary {
 	defer s.mu.Unlock()
 	s.inRun = true
 	s.running = parse(s.requested)
-	return s.discover(s.running)
+	b := s.discover(s.running)
+	s.segments = slices.Clone(b.Segments)
+	return b
 }
 
 // EndRun lets exclusions removed during the run go; changed reports whether
@@ -72,7 +100,7 @@ func (s *Scope) EndRun() (changed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	changed = s.inRun && !samePrefixes(s.running, parse(s.requested))
-	s.inRun, s.running = false, nil
+	s.inRun, s.running, s.segments = false, nil, nil
 	return changed
 }
 

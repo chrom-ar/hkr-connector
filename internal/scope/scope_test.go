@@ -86,3 +86,26 @@ func TestRequestedIsVerbatimButEnforcedIsMaskedAndSkipsGarbage(t *testing.T) {
 		t.Fatalf("enforced %v", got)
 	}
 }
+
+// A host's addresses come from DHCP and router advertisements, which any
+// LAN host can send: during a run, segments can only shrink, never be added
+// or widened.
+func TestARunsSegmentsNeverGrow(t *testing.T) {
+	segments := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}
+	s := New(nil, func(ex []netip.Prefix) boundary.Boundary {
+		return boundary.Boundary{Segments: segments, Excluded: ex}
+	})
+	s.BeginRun()
+	segments = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16"), netip.MustParsePrefix("192.168.9.0/24")}
+	if got := s.Enforced().Segments; !reflect.DeepEqual(got, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}) {
+		t.Fatalf("segments during the run %v", got)
+	}
+	segments = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/25")}
+	if got := s.Enforced().Segments; !reflect.DeepEqual(got, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/25")}) {
+		t.Fatalf("a narrowed segment: %v", got)
+	}
+	s.EndRun()
+	if got := s.Enforced().Segments; len(got) != 1 || got[0] != netip.MustParsePrefix("10.0.0.0/25") {
+		t.Fatalf("after the run %v", got)
+	}
+}

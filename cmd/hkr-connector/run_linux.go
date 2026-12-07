@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/imagecache"
 	"github.com/chrom-ar/hkr-connector/internal/l2activity"
 	"github.com/chrom-ar/hkr-connector/internal/listener"
+	"github.com/chrom-ar/hkr-connector/internal/neighbours"
 	"github.com/chrom-ar/hkr-connector/internal/netplumb"
 	"github.com/chrom-ar/hkr-connector/internal/nsnflog"
 	"github.com/chrom-ar/hkr-connector/internal/runtime"
@@ -77,7 +79,18 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 		return nil
 	}
 	dmg := newDamage(client, sc.Enforced)
-	ex.refenced = dmg.reapply
+	ex.holds = dmg.holds
+	dmg.macOf = func(ctx context.Context, a netip.Addr) net.HardwareAddr {
+		parent, _, err := fence.uplink()
+		if err != nil {
+			return nil
+		}
+		found, err := neighbours.Probe(ctx, parent, []netip.Addr{a})
+		if err != nil || len(found) == 0 || ex.gateway.IsValid() && bytes.Equal(found[0].MAC, ex.table.Latest(ex.gateway)) {
+			return nil
+		}
+		return found[0].MAC
+	}
 	reason := func(e violations.Event) string {
 		if dmg.Halted(e.Addr) {
 			return "halted"
@@ -207,6 +220,9 @@ func discoverOn(names []string) scope.Discover {
 		if err != nil {
 			slog.Error("could not read the host's interfaces", "error", err)
 			return boundary.Boundary{}
+		}
+		if len(names) > 0 {
+			return boundary.DiscoverNamed(ifaces, exclusions)
 		}
 		return boundary.Discover(ifaces, exclusions)
 	}

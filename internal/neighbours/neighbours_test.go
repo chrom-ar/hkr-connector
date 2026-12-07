@@ -1,8 +1,11 @@
 package neighbours
 
 import (
+	"errors"
+	"io"
 	"net"
 	"net/netip"
+	"os"
 	"reflect"
 	"testing"
 
@@ -155,5 +158,20 @@ func TestTableRefusesUnusableHardwareAddresses(t *testing.T) {
 	}
 	if len(tb.All()) != 0 {
 		t.Fatalf("kept %v", tb.All())
+	}
+}
+
+// A probe stops reading only at its deadline or when closed: one
+// malformed packet from a LAN host must not end it.
+func TestOnlyATimeoutOrCloseEndsAProbe(t *testing.T) {
+	for err, again := range map[error]bool{
+		os.ErrDeadlineExceeded:           false,
+		net.ErrClosed:                    false,
+		errors.New("invalid ARP packet"): true,
+		io.ErrUnexpectedEOF:              true,
+	} {
+		if got := ReadAgain(err); got != again {
+			t.Errorf("%v: read again %v", err, got)
+		}
 	}
 }

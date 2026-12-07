@@ -8,8 +8,10 @@ package neighbours
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"sync"
 
@@ -120,6 +122,13 @@ func isEdge(b boundary.Boundary, a netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// ReadAgain is whether a probe should keep reading after err: anything
+// but its deadline or a closed socket, such as a malformed packet a LAN
+// host sent, is skipped.
+func ReadAgain(err error) bool {
+	return !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, net.ErrClosed)
 }
 
 // maxPerHost caps the hardware addresses kept for one address, so a flood of

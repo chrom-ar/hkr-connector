@@ -93,6 +93,9 @@ func probeARP(ctx context.Context, ifi *net.Interface, addrs []netip.Addr) ([]bo
 		for {
 			p, _, err := c.Read()
 			if err != nil {
+				if ReadAgain(err) {
+					continue
+				}
 				return found
 			}
 			if p.Operation == arp.OperationReply && wanted[p.SenderIP] {
@@ -124,6 +127,9 @@ func probeNDP(ctx context.Context, ifi *net.Interface, addrs []netip.Addr) ([]bo
 		for {
 			m, _, _, err := c.ReadFrom()
 			if err != nil {
+				if ReadAgain(err) {
+					continue
+				}
 				return found
 			}
 			if na, ok := m.(*ndp.NeighborAdvertisement); ok && wanted[na.TargetAddress] {
