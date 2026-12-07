@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - A revoked or superseded connector's service reads as stopped, not failed.
 - Purging the .deb, or erasing the .rpm, deletes /var/lib/hkr-connector:
