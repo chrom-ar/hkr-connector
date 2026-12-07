@@ -23,6 +23,27 @@ type Packet struct {
 	// HwAddr is the source hardware address, when the kernel had one.
 	HwAddr  net.HardwareAddr
 	Payload []byte
+	// Seq is the kernel's number for this record in its group, when asked
+	// for; Lost is how many records it dropped just before this one.
+	Seq    uint32
+	HasSeq bool
+	Lost   uint32
+}
+
+// sequence follows a group's record numbers, to count the ones dropped.
+type sequence struct {
+	last uint32
+	have bool
+}
+
+// lost is how many records were dropped before seq.
+func (s *sequence) lost(seq uint32) uint32 {
+	var n uint32
+	if s.have && seq > s.last+1 {
+		n = seq - s.last - 1
+	}
+	s.last, s.have = seq, true
+	return n
 }
 
 const (
@@ -58,6 +79,7 @@ const (
 	attrHwAddr    = 8
 	attrPayload   = 9
 	attrPrefix    = 10
+	attrSeq       = 12
 )
 
 // nfgenmsgLen is the family, version and resource id before the attributes.
@@ -94,6 +116,10 @@ func parsePacket(data []byte) (Packet, error) {
 			p.Payload = append([]byte{}, b...)
 		case attrPrefix:
 			p.Prefix = ad.String()
+		case attrSeq:
+			if len(b) == 4 {
+				p.Seq, p.HasSeq = binary.BigEndian.Uint32(b), true
+			}
 		}
 	}
 	return p, ad.Err()

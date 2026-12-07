@@ -164,3 +164,16 @@ func TestItemsListsOnlyHostsThatLeftOK(t *testing.T) {
 		t.Fatalf("items %+v", items)
 	}
 }
+
+// A host already slow when first measured gets a high baseline; the slow
+// limit still stays under the probe's timeout, so it can be paced.
+func TestASlowStartingHostCanStillBePaced(t *testing.T) {
+	p := newProber(t)
+	for i := 0; i < Balanced.BaselineProbes; i++ {
+		p.probe(600*time.Millisecond, true)
+	}
+	p.probe(1900*time.Millisecond, true)
+	p.probe(1900*time.Millisecond, true)
+	it, changed := p.probe(1900*time.Millisecond, true)
+	p.expect(it, changed, Paced, LatencyClimb)
+}

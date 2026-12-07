@@ -2,12 +2,10 @@ package health
 
 import (
 	"context"
-	"errors"
 	"math/rand/v2"
 	"net"
 	"net/netip"
 	"strconv"
-	"syscall"
 	"time"
 
 	"golang.org/x/net/icmp"
@@ -18,23 +16,28 @@ import (
 // probeTimeout is how long a probe waits before it counts as failed.
 const probeTimeout = 2 * time.Second
 
-// Measure probes t once from the connector host: a TCP connect to its open
-// port, or an ICMP echo. A refused connect is still an answer: the host is
-// up and said so.
+// Measure probes t once from the connector host: a TCP connect to each
+// port it had open, or an ICMP echo. It fails if any fails, a refused
+// connect included: that port was open, so its service may be down.
 func Measure(ctx context.Context, t ProbeTarget) Probe {
 	start := time.Now()
-	var err error
-	if t.Port != 0 {
-		err = connect(ctx, t)
-	} else {
-		err = echo(ctx, t.Host)
+	if len(t.Ports) == 0 {
+		err := echo(ctx, t.Host)
+		return Probe{RTT: time.Since(start), OK: err == nil, At: start}
 	}
-	return Probe{RTT: time.Since(start), OK: err == nil || errors.Is(err, syscall.ECONNREFUSED), At: start}
+	worst := Probe{OK: true, At: start}
+	for _, port := range t.Ports {
+		began := time.Now()
+		err := connect(ctx, t.Host, port)
+		worst.RTT = max(worst.RTT, time.Since(began))
+		worst.OK = worst.OK && err == nil
+	}
+	return worst
 }
 
-func connect(ctx context.Context, t ProbeTarget) error {
+func connect(ctx context.Context, host netip.Addr, port uint16) error {
 	d := net.Dialer{Timeout: probeTimeout}
-	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(t.Host.String(), strconv.Itoa(int(t.Port))))
+	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host.String(), strconv.Itoa(int(port))))
 	if err == nil {
 		_ = c.Close()
 	}

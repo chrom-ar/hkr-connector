@@ -72,6 +72,15 @@ func Parse(frame []byte) (Frame, bool) {
 	return Frame{Kind: Other, Target: dst, EtherType: etherTypeString(typ)}, true
 }
 
+// Unreadable is a refused frame whose IP ethertype heads something that
+// does not parse as IP: still counted, as L2 activity to its MAC.
+func Unreadable(frame []byte) Frame {
+	if len(frame) < etherHeader {
+		return Frame{Kind: Other, Target: "*", EtherType: "0x0000"}
+	}
+	return Frame{Kind: Other, Target: net.HardwareAddr(frame[:6]).String(), EtherType: etherTypeString(binary.BigEndian.Uint16(frame[12:14]))}
+}
+
 func llcKind(dst []byte, llc []byte) string {
 	switch {
 	case bytes.Equal(dst, stpGroup) || len(llc) > 0 && llc[0] == 0x42:
@@ -82,9 +91,10 @@ func llcKind(dst []byte, llc []byte) string {
 	return Other
 }
 
-// arp reads an Ethernet/IPv4 ARP packet: its operation and target address.
+// arp reads an ARP packet for IPv4: its operation and target address,
+// whatever its hardware type, which hosts answer all the same.
 func arp(p []byte) (Frame, bool) {
-	if len(p) < 28 || !bytes.HasPrefix(p, []byte{0x00, 0x01, 0x08, 0x00, 6, 4}) {
+	if len(p) < 28 || !bytes.Equal(p[2:6], []byte{0x08, 0x00, 6, 4}) {
 		return Frame{Kind: Other, Target: "*", EtherType: etherTypeString(etherARP)}, true
 	}
 	target := netip.AddrFrom4([4]byte(p[24:28]))
@@ -105,38 +115,52 @@ type key struct {
 	refused                 bool
 }
 
-// Tally counts frames per kind, target and ethertype.
+// Tally counts frames per kind, target and ethertype, the refused ones
+// apart from those let out: each has its own cap and overflow.
 type Tally struct {
-	tally *tally.Tally[key, Frame]
+	sent, refused *tally.Tally[key, Frame]
 }
 
-// NewTally counts at most max keys; past them, one overflow.
+// NewTally counts at most max keys of each; past them, one overflow each.
 func NewTally(max int) *Tally {
-	return &Tally{tally: tally.New[key, Frame](max)}
+	return &Tally{sent: tally.New[key, Frame](max), refused: tally.New[key, Frame](max)}
+}
+
+func (t *Tally) of(refused bool) *tally.Tally[key, Frame] {
+	if refused {
+		return t.refused
+	}
+	return t.sent
 }
 
 // Add counts f, seen at at; refused when the fence did not let it out.
 func (t *Tally) Add(f Frame, refused bool, at time.Time) {
-	t.tally.Add(key{f.Kind, f.Target, f.EtherType, refused}, f, at)
+	t.of(refused).Add(key{f.Kind, f.Target, f.EtherType, refused}, f, at)
 }
 
 // Flush returns what was counted, as `l2_activity` items, and starts over.
 // allows tells whether an ARP target is inside the boundary.
 func (t *Tally) Flush(runID string, allows func(netip.Addr) bool) []map[string]any {
-	items, entries, overflow := t.tally.Flush()
-	for _, e := range entries {
-		outside := e.Sample.TargetIP.IsValid() && !allows(e.Sample.TargetIP)
-		items = append(items, item(runID, e.Key, outside, e.Count))
-	}
-	if overflow.N > 0 {
-		items = append(items, item(runID, key{Other, "*", "0x0000", false}, false, overflow))
+	var items []map[string]any
+	for _, refused := range []bool{false, true} {
+		queued, entries, overflow := t.of(refused).Flush()
+		items = append(items, queued...)
+		for _, e := range entries {
+			outside := e.Sample.TargetIP.IsValid() && !allows(e.Sample.TargetIP)
+			items = append(items, item(runID, e.Key, outside, e.Count))
+		}
+		if overflow.N > 0 {
+			items = append(items, item(runID, key{Other, "*", "0x0000", refused}, false, overflow))
+		}
 	}
 	return items
 }
 
 // Requeue keeps items that could not be sent for the next flush.
 func (t *Tally) Requeue(items []map[string]any) {
-	t.tally.Requeue(items)
+	for _, it := range items {
+		t.of(it["refused"] == true).Requeue([]map[string]any{it})
+	}
 }
 
 func item(runID string, k key, outside bool, c tally.Count) map[string]any {

@@ -5,6 +5,7 @@
 package tally
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
@@ -30,14 +31,33 @@ type Count struct {
 	First, Last time.Time
 }
 
-func (c *Count) bump(at time.Time) {
-	if c.N == 0 || at.Before(c.First) {
-		c.First = at
+func (c *Count) bump(at time.Time) { c.Add(Count{N: 1, First: at, Last: at}) }
+
+// Add merges o into c.
+func (c *Count) Add(o Count) {
+	if o.N <= 0 {
+		return
 	}
-	if at.After(c.Last) {
-		c.Last = at
+	if c.N == 0 || o.First.Before(c.First) {
+		c.First = o.First
 	}
-	c.N++
+	if o.Last.After(c.Last) {
+		c.Last = o.Last
+	}
+	c.N += o.N
+}
+
+// countOf reads the count an item carries, as item builders write it; one
+// it cannot read counts once, now.
+func countOf(it map[string]any) Count {
+	n, _ := it["count"].(int)
+	first, err1 := time.Parse(time.RFC3339Nano, fmt.Sprint(it["first_seen_at"]))
+	last, err2 := time.Parse(time.RFC3339Nano, fmt.Sprint(it["last_seen_at"]))
+	if n <= 0 || err1 != nil || err2 != nil {
+		now := time.Now()
+		return Count{N: max(n, 1), First: now, Last: now}
+	}
+	return Count{N: n, First: first, Last: last}
 }
 
 // Stamps are the count's times as HKr reads them.
@@ -99,13 +119,13 @@ func (t *Tally[K, V]) Flush() (queued []map[string]any, entries []Entry[K, V], o
 }
 
 // Requeue keeps items that could not be sent for the next flush, up to the
-// cap; past it they are counted in the overflow.
+// cap; past it their counts and times go to the overflow.
 func (t *Tally[K, V]) Requeue(items []map[string]any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, it := range items {
 		if len(t.queued) >= t.max {
-			t.overflow.bump(time.Now())
+			t.overflow.Add(countOf(it))
 			continue
 		}
 		t.queued = append(t.queued, it)

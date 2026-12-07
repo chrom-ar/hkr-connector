@@ -375,7 +375,7 @@ type reporter struct {
 func newReporter(client *tunnel.Client, reason func(violations.Event) string, b func() boundary.Boundary) *reporter {
 	return &reporter{
 		client: client, reason: reason, boundary: b,
-		refusals: violations.NewAggregator(10000), l2: l2activity.NewTally(10000),
+		refusals: violations.NewAggregator(10000, reason), l2: l2activity.NewTally(10000),
 	}
 }
 
@@ -385,19 +385,17 @@ func (r *reporter) watch(ctx context.Context, pid int, runID string) {
 	r.mu.Lock()
 	r.runID, r.cancel = runID, cancel
 	r.mu.Unlock()
-	listen := func(group uint16, fn func(nsnflog.Packet)) {
-		if err := nsnflog.Listen(wctx, pid, group, fn); err != nil && wctx.Err() == nil {
-			slog.Error("could not read the fence's log", "group", group, "error", err)
-		}
-	}
-	go listen(netplumb.LogGroup, r.refused)
-	go listen(netplumb.L2Group, r.sent)
+	go nsnflog.Keep(wctx, pid, netplumb.LogGroup, r.refused)
+	go nsnflog.Keep(wctx, pid, netplumb.L2Group, r.sent)
 }
 
 // refused counts what the fence refused: a non-IP frame as L2 activity,
 // anything else as a violation.
 func (r *reporter) refused(p nsnflog.Packet) {
 	now := time.Now()
+	if p.Lost > 0 {
+		r.refusals.Unrecorded(int(p.Lost), now)
+	}
 	if frame, ok := p.Frame(); ok {
 		if f, ok := l2activity.Parse(frame); ok {
 			r.l2.Add(f, true, now)
@@ -407,6 +405,11 @@ func (r *reporter) refused(p nsnflog.Packet) {
 	dst, network := p.Split()
 	if e, ok := violations.Parse(network, dst); ok {
 		r.refusals.Add(e, now)
+		return
+	}
+	// An IP ethertype heading something that is not IP: still a refusal.
+	if frame, ok := p.Frame(); ok {
+		r.l2.Add(l2activity.Unreadable(frame), true, now)
 	}
 }
 
@@ -444,7 +447,7 @@ func (r *reporter) flushLoop(ctx context.Context) {
 		if s == nil || runID == "" {
 			continue // kept, up to the caps, until HKr is back
 		}
-		send(s, "violations", r.refusals.Flush(runID, r.reason), r.refusals.Requeue)
+		send(s, "violations", r.refusals.Flush(runID), r.refusals.Requeue)
 		send(s, "l2_activity", r.l2.Flush(runID, r.boundary().Allows), r.l2.Requeue)
 	}
 }

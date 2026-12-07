@@ -68,10 +68,11 @@ func (d *damage) current() *damageRun {
 func (d *damage) start(ctx context.Context, pid int, runID string) {
 	d.stop()
 	rctx, cancel := context.WithCancel(ctx)
+	monitor := health.NewMonitor(d.policy)
 	r := &damageRun{
 		id: runID, pid: pid, cancel: cancel,
-		monitor:    health.NewMonitor(d.policy),
-		targets:    health.NewTargets(maxProbed),
+		monitor:    monitor,
+		targets:    health.NewTargets(maxProbed, func(a netip.Addr) bool { return monitor.State(a) != health.OK }),
 		handshakes: health.NewHandshakes(),
 		kick:       make(chan struct{}, 1),
 		macs:       map[netip.Addr]net.HardwareAddr{},
@@ -81,12 +82,7 @@ func (d *damage) start(ctx context.Context, pid int, runID string) {
 	d.mu.Unlock()
 	d.refreshScope()
 
-	go func() {
-		err := nsnflog.Listen(rctx, pid, netplumb.HealthGroup, func(p nsnflog.Packet) { d.sampled(r, p) })
-		if err != nil && rctx.Err() == nil {
-			slog.Error("could not sample the toolbox's traffic for damage control", "error", err)
-		}
-	}()
+	go nsnflog.Keep(rctx, pid, netplumb.HealthGroup, func(p nsnflog.Packet) { d.sampled(r, p) })
 	go d.probeLoop(rctx, r)
 }
 
@@ -151,10 +147,9 @@ func (d *damage) probeLoop(ctx context.Context, r *damageRun) {
 
 // probeAll probes every due host at once and acts on what changed.
 func (d *damage) probeAll(ctx context.Context, r *damageRun) {
-	held := func(a netip.Addr) bool { return r.monitor.State(a) != health.OK }
 	var wg sync.WaitGroup
 	changes := make(chan health.Item, maxProbed)
-	for _, tg := range r.targets.Due(time.Now(), held) {
+	for _, tg := range r.targets.Due(time.Now()) {
 		if r.monitor.State(tg.Host) == health.Halted {
 			continue
 		}

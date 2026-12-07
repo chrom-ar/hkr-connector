@@ -253,12 +253,7 @@ func (e *exclusions) watch(ctx context.Context, pid int) {
 	e.mu.Unlock()
 	// Anything learned, or narrowed, since the toolbox was plumbed.
 	e.refence(wctx)
-	go func() {
-		err := neighbours.ListenSeen(wctx, pid, netplumb.SeenGroup, func(n boundary.Neighbour) { e.learn(wctx, n) })
-		if err != nil && wctx.Err() == nil {
-			slog.Error("could not watch for excluded hosts", "error", err)
-		}
-	}()
+	go neighbours.ListenSeen(wctx, pid, netplumb.SeenGroup, func(n boundary.Neighbour) { e.learn(wctx, n) })
 }
 
 func (e *exclusions) stop() {

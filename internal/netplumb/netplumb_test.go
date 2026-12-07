@@ -220,6 +220,8 @@ func TestDamageControlComesFirstAndIsSampled(t *testing.T) {
 		"@ll,96,16 0x86dd @ll,160,8 6 @ll,536,8 & 0x12 == 0x02 limit rate 200/second log group 80",
 		"@ll,96,16 0x86dd @ll,160,8 17 limit rate 200/second log group 80",
 		"@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 128 limit rate 200/second log group 80",
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x02 == 0x00 limit rate 200/second log group 80",
+		"@ll,96,16 0x86dd @ll,160,8 6 @ll,536,8 & 0x02 == 0x00 limit rate 200/second log group 80",
 		"@ll,96,16 0x86dd @ll,160,8 6 @ll,536,8 & 0x12 == 0x12 limit rate 200/second log group 80",
 	} {
 		if !strings.Contains(rules, want) {
@@ -279,6 +281,7 @@ func TestProtectedAddressesAreNeitherSentFromNorClaimed(t *testing.T) {
 		`@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 136 @ll,496,128 { 0xfe800000000000000000000000000001-0xfe800000000000000000000000000001 }`,
 		`@ll,96,16 0x0800 @ll,208,32 != { 0x00000000-0x00000000, 0x0a000000-0x0a0000ff }`,
 		`@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 { 134, 137 }`,
+		`@ll,96,16 0x0806 @ll,112,16 != 0x0001 log prefix "hkr-l2 " group 77 drop`,
 	} {
 		if !strings.Contains(rules, want) {
 			t.Fatalf("ruleset lacks %q:\n%s", want, rules)

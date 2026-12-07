@@ -59,7 +59,14 @@ func (h *Handshakes) Out(p []byte, at time.Time) (Sample, bool) {
 		}
 	case 6:
 		local, port, flags, ok := tcp(l4)
-		if !ok || flags&0x12 != 0x02 {
+		if !ok {
+			return Sample{}, false
+		}
+		if flags&0x02 == 0 {
+			// Data on a connection already open: work on the host too.
+			return Sample{Host: dst}, true
+		}
+		if flags&0x12 != 0x02 {
 			return Sample{}, false
 		}
 		h.mu.Lock()
@@ -75,7 +82,9 @@ func (h *Handshakes) Out(p []byte, at time.Time) (Sample, bool) {
 	return Sample{}, false
 }
 
-// In reads a SYN-ACK back. The port answered, so it is open.
+// In reads a SYN-ACK back to a SYN the toolbox sent: the port answered, so
+// it is open. One nothing asked for, which any LAN host can forge, says
+// nothing.
 func (h *Handshakes) In(p []byte, at time.Time) (Sample, bool) {
 	proto, src, _, l4, ok := network(p)
 	if !ok || proto != 6 {
@@ -85,16 +94,18 @@ func (h *Handshakes) In(p []byte, at time.Time) (Sample, bool) {
 	if !ok || flags&0x12 != 0x12 {
 		return Sample{}, false
 	}
-	s := Sample{Host: src, Port: port}
 	k := flow{src, port, local}
 	h.mu.Lock()
-	if sent, ok := h.pending[k]; ok {
-		delete(h.pending, k)
-		if d := at.Sub(sent); d >= 0 && d <= pendingFor {
-			s.Handshake = d
-		}
+	defer h.mu.Unlock()
+	sent, asked := h.pending[k]
+	if !asked {
+		return Sample{}, false
 	}
-	h.mu.Unlock()
+	delete(h.pending, k)
+	s := Sample{Host: src, Port: port}
+	if d := at.Sub(sent); d >= 0 && d <= pendingFor {
+		s.Handshake = d
+	}
 	return s, true
 }
 
@@ -138,9 +149,13 @@ func tcp(l4 []byte) (src, dst uint16, flags byte, ok bool) {
 // unless damage control holds it.
 const busyFor = time.Minute
 
+// maxPorts caps the open ports probed per host.
+const maxPorts = 4
+
 // Targets are the hosts the toolbox works on: the ones worth probing.
 type Targets struct {
-	max int
+	max  int
+	held func(netip.Addr) bool // damage control holds it: never dropped
 
 	mu    sync.Mutex
 	hosts map[netip.Addr]*target
@@ -148,52 +163,70 @@ type Targets struct {
 
 type target struct {
 	lastHit time.Time
-	open    uint16 // a TCP port seen answering; 0 for none
+	open    []uint16 // TCP ports seen answering, the first few
 }
 
-// NewTargets holds at most max hosts.
-func NewTargets(max int) *Targets {
-	return &Targets{max: max, hosts: map[netip.Addr]*target{}}
+// NewTargets holds at most max hosts; held ones are never dropped.
+func NewTargets(max int, held func(netip.Addr) bool) *Targets {
+	return &Targets{max: max, held: held, hosts: map[netip.Addr]*target{}}
 }
 
 // Hit records the toolbox working on s.Host; a SYN-ACK marks its port open.
-// Past the cap, a new host is not taken on until another goes quiet.
+// When the list is full, a new host replaces the one quiet the longest
+// that is not held, so keeping many hosts barely busy cannot hide another.
 func (t *Targets) Hit(s Sample, opened bool, at time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	tg := t.hosts[s.Host]
 	if tg == nil {
-		if len(t.hosts) >= t.max {
+		if len(t.hosts) >= t.max && !t.evictQuietest() {
 			return
 		}
 		tg = &target{}
 		t.hosts[s.Host] = tg
 	}
 	tg.lastHit = at
-	if opened && s.Port != 0 {
-		tg.open = s.Port
+	if opened && s.Port != 0 && !slices.Contains(tg.open, s.Port) && len(tg.open) < maxPorts {
+		tg.open = append(tg.open, s.Port)
 	}
 }
 
-// ProbeTarget is one host to probe: a TCP port to connect to, or 0 for an
-// ICMP echo.
-type ProbeTarget struct {
-	Host netip.Addr
-	Port uint16
+func (t *Targets) evictQuietest() bool {
+	var quietest netip.Addr
+	for a, tg := range t.hosts {
+		if t.held(a) {
+			continue
+		}
+		if !quietest.IsValid() || tg.lastHit.Before(t.hosts[quietest].lastHit) {
+			quietest = a
+		}
+	}
+	if !quietest.IsValid() {
+		return false
+	}
+	delete(t.hosts, quietest)
+	return true
 }
 
-// Due drops hosts quiet for a minute, except those keep holds on, and
-// lists the rest, sorted.
-func (t *Targets) Due(now time.Time, keep func(netip.Addr) bool) []ProbeTarget {
+// ProbeTarget is one host to probe: the TCP ports seen open, or none for an
+// ICMP echo.
+type ProbeTarget struct {
+	Host  netip.Addr
+	Ports []uint16
+}
+
+// Due drops hosts quiet for a minute, except held ones, and lists the
+// rest, sorted.
+func (t *Targets) Due(now time.Time) []ProbeTarget {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var out []ProbeTarget
 	for a, tg := range t.hosts {
-		if now.Sub(tg.lastHit) > busyFor && !keep(a) {
+		if now.Sub(tg.lastHit) > busyFor && !t.held(a) {
 			delete(t.hosts, a)
 			continue
 		}
-		out = append(out, ProbeTarget{a, tg.open})
+		out = append(out, ProbeTarget{a, slices.Clone(tg.open)})
 	}
 	slices.SortFunc(out, func(x, y ProbeTarget) int { return x.Host.Compare(y.Host) })
 	return out

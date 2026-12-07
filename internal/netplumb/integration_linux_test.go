@@ -416,11 +416,7 @@ func TestFramesFromAnExcludedHostAreSeen(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	seen := make(chan boundary.Neighbour, 16)
-	go func() {
-		if err := neighbours.ListenSeen(ctx, pid, SeenGroup, func(n boundary.Neighbour) { seen <- n }); err != nil {
-			t.Errorf("listen: %v", err)
-		}
-	}()
+	go neighbours.ListenSeen(ctx, pid, SeenGroup, func(n boundary.Neighbour) { seen <- n })
 	time.Sleep(300 * time.Millisecond)
 
 	_ = try("ip", "netns", "exec", "exc", "ping", "-c1", "-W1", "10.77.0.200")

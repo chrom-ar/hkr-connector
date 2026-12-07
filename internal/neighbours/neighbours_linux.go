@@ -159,9 +159,9 @@ func set(addrs []netip.Addr) map[netip.Addr]bool {
 }
 
 // ListenSeen reads the frames the fence of the toolbox pid logged from
-// excluded hosts, until ctx ends.
-func ListenSeen(ctx context.Context, pid int, group uint16, fn func(boundary.Neighbour)) error {
-	return nsnflog.Listen(ctx, pid, group, func(p nsnflog.Packet) {
+// excluded hosts, until ctx ends, listening again after a failure.
+func ListenSeen(ctx context.Context, pid int, group uint16, fn func(boundary.Neighbour)) {
+	nsnflog.Keep(ctx, pid, group, func(p nsnflog.Packet) {
 		_, network := p.Split()
 		if n, ok := ParseSeen(network, p.Protocol, p.HwAddr); ok {
 			fn(n)

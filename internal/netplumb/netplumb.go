@@ -205,8 +205,8 @@ func Ruleset(f Fence, segmentDev string) string {
 }
 
 // samplingRules log, rate-limited, what tells damage control which hosts
-// the toolbox works on: TCP SYNs, UDP and echo requests, over IPv4 and
-// IPv6. They come after every refusal, so only what leaves is sampled.
+// the toolbox works on: TCP SYNs and data, UDP and echo requests, over
+// IPv4 and IPv6. They come after every refusal, so only what leaves is sampled.
 func samplingRules() string {
 	var r strings.Builder
 	for _, rule := range []string{
@@ -216,6 +216,9 @@ func samplingRules() string {
 		"@ll,96,16 0x86dd @ll,160,8 6 @ll,536,8 & 0x12 == 0x02",
 		"@ll,96,16 0x86dd @ll,160,8 17",
 		"@ll,96,16 0x86dd @ll,160,8 58 @ll,432,8 128",
+		// Data on connections already open: the host is still worked on.
+		"@ll,96,16 0x0800 @ll,112,8 0x45 @ll,184,8 6 @ll,376,8 & 0x02 == 0x00",
+		"@ll,96,16 0x86dd @ll,160,8 6 @ll,536,8 & 0x02 == 0x00",
 	} {
 		fmt.Fprintf(&r, "\t\t%s limit rate %d/second log group %d\n", rule, sampleRate, HealthGroup)
 	}
@@ -245,6 +248,9 @@ func spoofingRules(f Fence) string {
 		ip4 + " @ll,184,8 17 @ll,272,16 67",
 		ip6 + " @ll,160,8 17 @ll,432,16 547",
 		ip6 + " @ll,160,8 58 @ll,432,8 { 134, 137 }",
+		// ARP only for Ethernet: another hardware type is answered all the
+		// same, but would read differently in the L2 record.
+		"@ll,96,16 0x0806 @ll,112,16 != 0x0001",
 		ip4 + " @ll,208,32 != { " + ranges(from4) + " }",
 		ip6 + " @ll,176,128 != { " + ranges(from6) + " }",
 	}

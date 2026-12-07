@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -51,7 +52,6 @@ func TestTimesASYNToItsSYNACK(t *testing.T) {
 func TestIgnoresWhatIsNotASample(t *testing.T) {
 	h := NewHandshakes()
 	for name, p := range map[string][]byte{
-		"ack":     ipPacket(6, toolboxAddr, far, tcpSegment(40000, 443, 0x10)),
 		"options": append([]byte{0x46}, make([]byte, 40)...),
 		"runt":    {0x45, 0},
 	} {
@@ -74,26 +74,75 @@ func TestALateSYNACKIsNotTimed(t *testing.T) {
 }
 
 func TestTargetsKeepOpenPortsAndDropQuietHosts(t *testing.T) {
-	tg := NewTargets(2)
 	other := netip.MustParseAddr("10.77.0.51")
+	held := other
+	tg := NewTargets(2, func(a netip.Addr) bool { return a == held })
 	tg.Hit(Sample{Host: far, Port: 443}, true, t0)
 	tg.Hit(Sample{Host: far, Port: 8080}, false, t0)
 	tg.Hit(Sample{Host: other}, false, t0)
-	tg.Hit(Sample{Host: netip.MustParseAddr("10.77.0.52")}, false, t0)
 
-	due := tg.Due(t0.Add(time.Second), func(netip.Addr) bool { return false })
-	if len(due) != 2 || due[0] != (ProbeTarget{far, 443}) || due[1] != (ProbeTarget{other, 0}) {
+	due := tg.Due(t0.Add(time.Second))
+	if len(due) != 2 || due[0].Host != far || !reflect.DeepEqual(due[0].Ports, []uint16{443}) || due[1].Host != other {
 		t.Fatalf("due %+v", due)
 	}
-
-	held := func(a netip.Addr) bool { return a == other }
-	due = tg.Due(t0.Add(2*time.Minute), held)
+	due = tg.Due(t0.Add(2 * time.Minute))
 	if len(due) != 1 || due[0].Host != other {
 		t.Fatalf("after a quiet minute %+v", due)
 	}
 }
 
-func TestMeasureCountsARefusedConnectAsAnAnswer(t *testing.T) {
+// When the list is full, a new host takes the place of the one quiet the
+// longest that damage control does not hold: keeping many hosts barely
+// busy cannot hide another.
+func TestANewHostReplacesTheQuietestOne(t *testing.T) {
+	a, b, c := netip.MustParseAddr("10.77.0.1"), netip.MustParseAddr("10.77.0.2"), netip.MustParseAddr("10.77.0.3")
+	tg := NewTargets(2, func(x netip.Addr) bool { return x == a })
+	tg.Hit(Sample{Host: a}, false, t0)
+	tg.Hit(Sample{Host: b}, false, t0.Add(time.Second))
+	tg.Hit(Sample{Host: c}, false, t0.Add(2*time.Second))
+	var hosts []netip.Addr
+	for _, d := range tg.Due(t0.Add(3 * time.Second)) {
+		hosts = append(hosts, d.Host)
+	}
+	if !reflect.DeepEqual(hosts, []netip.Addr{a, c}) {
+		t.Fatalf("watched %v", hosts)
+	}
+}
+
+// Every port seen open is probed, up to a few, so a quiet port cannot hide
+// the one under load.
+func TestEveryOpenPortIsProbed(t *testing.T) {
+	tg := NewTargets(4, func(netip.Addr) bool { return false })
+	for _, port := range []uint16{80, 443, 22, 8080, 9000} {
+		tg.Hit(Sample{Host: far, Port: port}, true, t0)
+	}
+	due := tg.Due(t0)
+	if len(due) != 1 || !reflect.DeepEqual(due[0].Ports, []uint16{80, 443, 22, 8080}) {
+		t.Fatalf("due %+v", due)
+	}
+}
+
+// A SYN-ACK the toolbox did not ask for, which any LAN host can forge,
+// says nothing.
+func TestAnUnaskedSYNACKIsNotASample(t *testing.T) {
+	h := NewHandshakes()
+	if _, ok := h.In(ipPacket(6, far, toolboxAddr, tcpSegment(443, 40000, 0x12)), t0); ok {
+		t.Fatal("an unasked SYN-ACK counted")
+	}
+}
+
+// Data on a connection already open is work on the host too.
+func TestTCPDataCountsAsWork(t *testing.T) {
+	h := NewHandshakes()
+	s, ok := h.Out(ipPacket(6, toolboxAddr, far, tcpSegment(40000, 443, 0x18)), t0)
+	if !ok || s.Host != far || s.Port != 0 {
+		t.Fatalf("data %+v %v", s, ok)
+	}
+}
+
+// A port seen open that now refuses is a service the test may have
+// brought down: that is a failed probe, not an answer.
+func TestMeasureCountsARefusedConnectAsAFailure(t *testing.T) {
 	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -101,8 +150,8 @@ func TestMeasureCountsARefusedConnectAsAnAnswer(t *testing.T) {
 	port := uint16(l.Addr().(*net.TCPAddr).Port)
 	l.Close()
 
-	p := Measure(context.Background(), ProbeTarget{Host: netip.MustParseAddr("127.0.0.1"), Port: port})
-	if !p.OK || p.RTT <= 0 {
+	p := Measure(context.Background(), ProbeTarget{Host: netip.MustParseAddr("127.0.0.1"), Ports: []uint16{port}})
+	if p.OK {
 		t.Fatalf("probe %+v", p)
 	}
 }

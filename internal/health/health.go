@@ -30,9 +30,12 @@ const (
 type Policy struct {
 	// BaselineProbes good answers make a host's baseline, their median.
 	BaselineProbes int
-	// A probe is slow above SlowFactor × baseline, and above SlowFloor.
-	SlowFactor float64
-	SlowFloor  time.Duration
+	// A probe is slow above SlowFactor × baseline, and above SlowFloor;
+	// always above SlowCeiling, which stays under the probe's timeout so a
+	// host already slow when first measured can still be paced.
+	SlowFactor  float64
+	SlowFloor   time.Duration
+	SlowCeiling time.Duration
 	// Window is how many recent probes the failure rate is over.
 	Window   int
 	FailRate float64
@@ -56,6 +59,7 @@ var Balanced = Policy{
 	BaselineProbes: 6,
 	SlowFactor:     5,
 	SlowFloor:      200 * time.Millisecond,
+	SlowCeiling:    1500 * time.Millisecond,
 	Window:         10,
 	FailRate:       0.3,
 	Streak:         3,
@@ -230,6 +234,9 @@ func (m *Monitor) record(h *host, p Probe) {
 
 func (m *Monitor) slow(h *host, p Probe) bool {
 	limit := max(time.Duration(m.policy.SlowFactor*float64(h.baseline)), m.policy.SlowFloor)
+	if m.policy.SlowCeiling > 0 {
+		limit = min(limit, m.policy.SlowCeiling)
+	}
 	return p.OK && p.RTT > limit
 }
 

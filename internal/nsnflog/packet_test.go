@@ -54,3 +54,22 @@ func TestSplitsOnlyANetdevEgressFrame(t *testing.T) {
 		}
 	}
 }
+
+// The kernel numbers what it logs; a gap is records it dropped, which are
+// counted rather than lost without a trace.
+func TestGapsInTheSequenceCountLostRecords(t *testing.T) {
+	attrs, _ := netlink.MarshalAttributes([]netlink.Attribute{
+		{Type: attrPacketHdr, Data: []byte{0x08, 0x00, 1, 0}},
+		{Type: attrSeq, Data: []byte{0, 0, 0, 7}},
+	})
+	p, err := parsePacket(append([]byte{5, 0, 0, 77}, attrs...))
+	if err != nil || p.Seq != 7 || !p.HasSeq {
+		t.Fatalf("seq %+v %v", p, err)
+	}
+	var s sequence
+	for _, c := range []struct{ seq, lost uint32 }{{3, 0}, {4, 0}, {9, 4}, {10, 0}} {
+		if got := s.lost(c.seq); got != c.lost {
+			t.Fatalf("after %d: lost %d, want %d", c.seq, got, c.lost)
+		}
+	}
+}

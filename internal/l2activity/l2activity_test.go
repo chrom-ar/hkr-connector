@@ -97,3 +97,45 @@ func TestOverflowIsOneOtherItem(t *testing.T) {
 		t.Fatalf("got %v", items)
 	}
 }
+
+// Refused frames have their own room: allowed ARP cannot push them into
+// an overflow reported as let out.
+func TestRefusedFramesKeepTheirOwnCount(t *testing.T) {
+	tl := NewTally(1)
+	now := time.Now()
+	for i := byte(1); i <= 3; i++ {
+		f, _ := Parse(ether(broadcast, 0x0806, arpPacket(1, [4]byte{10, 77, 0, i})...))
+		tl.Add(f, false, now)
+	}
+	stp, _ := Parse(ether([]byte{0x01, 0x80, 0xc2, 0, 0, 0}, 0x0026, 0x42, 0x42))
+	tl.Add(stp, true, now)
+	refused := 0
+	for _, it := range tl.Flush("r1", func(netip.Addr) bool { return true }) {
+		if it["refused"] == true {
+			refused += it["count"].(int)
+		}
+	}
+	if refused != 1 {
+		t.Fatalf("refused frames reported: %d", refused)
+	}
+}
+
+// ARP that names an IPv4 target is read whatever its hardware type, which
+// a host answers all the same.
+func TestARPOfAnyHardwareTypeNamesItsTarget(t *testing.T) {
+	p := arpPacket(1, [4]byte{10, 77, 0, 9})
+	p[1] = 6
+	f, ok := Parse(ether(broadcast, 0x0806, p...))
+	if !ok || f.Kind != ARPRequest || f.Target != "10.77.0.9" {
+		t.Fatalf("got %+v", f)
+	}
+}
+
+// A refused frame with an IP ethertype that does not parse as IP is still
+// reported, as refused L2 activity.
+func TestAnUnreadableIPFrameIsStillCounted(t *testing.T) {
+	f := Unreadable(ether(broadcast, 0x0800, 0x00, 0x01))
+	if f.Kind != Other || f.EtherType != "0x0800" || f.Target != "ff:ff:ff:ff:ff:ff" {
+		t.Fatalf("got %+v", f)
+	}
+}

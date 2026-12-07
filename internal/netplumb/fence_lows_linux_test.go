@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/chrom-ar/hkr-connector/internal/boundary"
+	"github.com/chrom-ar/hkr-connector/internal/nsnflog"
 )
 
 // broadcasts counts, in the target's namespace, the broadcast frames the
@@ -158,5 +159,31 @@ func TestAHaltedHostIsRefusedByHardwareAddress(t *testing.T) {
 	}
 	if a.arrives(etherIPv4, to(ipv4(self4, 17, nil, udp(40000, 9)), "10.77.0.77")) {
 		t.Fatal("reached a halted host at another address")
+	}
+}
+
+// The kernel numbers the records it logs, so the ones it drops are counted.
+func TestLoggedRecordsAreNumbered(t *testing.T) {
+	pid := lab(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan nsnflog.Packet, 16)
+	go nsnflog.Keep(ctx, pid, LogGroup, func(p nsnflog.Packet) { got <- p })
+	time.Sleep(300 * time.Millisecond)
+	_ = toolbox(pid, "ping", "-c2", "-i0.2", "-W1", outside).Run()
+	var seqs []uint32
+	for len(seqs) < 2 {
+		select {
+		case p := <-got:
+			if !p.HasSeq {
+				t.Fatal("a record with no number")
+			}
+			seqs = append(seqs, p.Seq)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("records %v", seqs)
+		}
+	}
+	if seqs[1] != seqs[0]+1 {
+		t.Fatalf("numbers %v", seqs)
 	}
 }
