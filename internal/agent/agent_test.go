@@ -15,7 +15,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -36,6 +38,11 @@ type fakeRuntime struct {
 	usage     int64
 	pruneRepo string
 	pruneKeep []string
+	listed    []runtime.Container // what List gives; one toolbox by default
+	pids      []int               // what PID gives, in turn; 4242 by default
+	failRm    bool
+	timeouts  []time.Duration // of each Exec
+	mu        sync.Mutex
 	noImage   bool
 	fullFor   int // provisions that find no disk space
 }
@@ -60,14 +67,31 @@ func (f *fakeRuntime) Load(_ context.Context, tarball io.Reader) error {
 	f.loaded, _ = io.ReadAll(tarball)
 	return nil
 }
-func (f *fakeRuntime) PID(context.Context, string) (int, error)     { return 4242, nil }
+func (f *fakeRuntime) PID(context.Context, string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.pids) > 0 {
+		pid := f.pids[0]
+		if len(f.pids) > 1 {
+			f.pids = f.pids[1:]
+		}
+		return pid, nil
+	}
+	return 4242, nil
+}
 func (f *fakeRuntime) Usage(context.Context, string) (int64, error) { return f.usage, nil }
 func (f *fakeRuntime) PruneImages(_ context.Context, repository string, keep ...string) error {
 	f.pruneRepo, f.pruneKeep = repository, keep
 	return nil
 }
+func (f *fakeRuntime) call(name string) {
+	f.mu.Lock()
+	f.calls = append(f.calls, name)
+	f.mu.Unlock()
+}
 func (f *fakeRuntime) Exec(_ context.Context, _ string, s runtime.ExecSpec) (runtime.ExecResult, error) {
-	f.calls = append(f.calls, "exec:"+strings.Join(s.Cmd, " "))
+	f.call("exec:" + strings.Join(s.Cmd, " "))
+	f.timeouts = append(f.timeouts, s.Timeout)
 	return runtime.ExecResult{Output: []byte("ok"), ExitCode: 0, Duration: time.Millisecond}, nil
 }
 func (f *fakeRuntime) WriteFile(_ context.Context, _ string, path string, b []byte) error {
@@ -86,15 +110,21 @@ func (f *fakeRuntime) CopyOut(context.Context, string, string) (io.ReadCloser, e
 	return io.NopCloser(bytes.NewReader([]byte("tar"))), nil
 }
 func (f *fakeRuntime) State(context.Context, string) (string, error) { return f.state, nil }
-func (f *fakeRuntime) Stop(context.Context, string) error {
-	f.calls = append(f.calls, "stop")
+func (f *fakeRuntime) Stop(_ context.Context, id string) error {
+	f.call("stop " + id)
 	return nil
 }
-func (f *fakeRuntime) Remove(context.Context, string) error {
-	f.calls = append(f.calls, "remove")
+func (f *fakeRuntime) Remove(_ context.Context, id string) error {
+	f.call("remove " + id)
+	if f.failRm {
+		return errors.New("engine not answering")
+	}
 	return nil
 }
 func (f *fakeRuntime) List(context.Context, string, string) ([]runtime.Container, error) {
+	if f.listed != nil {
+		return f.listed, nil
+	}
 	return []runtime.Container{{ID: "c0ffee", RunID: "run1"}}, nil
 }
 
@@ -162,7 +192,7 @@ func TestAContainerThatCannotBeFencedIsRemoved(t *testing.T) {
 	if _, err := a.provision(context.Background(), map[string]any{"image": loadedImage(t, a), "run_id": "run1"}); err == nil {
 		t.Fatal("provisioned without a boundary")
 	}
-	if !contains(rt.calls, "remove") {
+	if !removed(rt.calls) {
 		t.Fatalf("an unfenced container was left behind: %v", rt.calls)
 	}
 }
@@ -195,8 +225,10 @@ func TestAliveMapsGone(t *testing.T) {
 
 func TestCleanupUnplumbs(t *testing.T) {
 	a, rt, nw := agent(t)
-	a.cleanup(context.Background(), "c0ffee")
-	if !contains(rt.calls, "remove") || !contains(nw.calls, "unplumb") {
+	if err := a.cleanup(context.Background(), "c0ffee"); err != nil {
+		t.Fatal(err)
+	}
+	if !removed(rt.calls) || !contains(nw.calls, "unplumb") {
 		t.Fatalf("rt %v net %v", rt.calls, nw.calls)
 	}
 }
@@ -215,14 +247,16 @@ func contains(list []string, want string) bool {
 // every container started from it would too.
 func TestRefusesAContainerItDidNotStart(t *testing.T) {
 	a, rt, nw := agent(t)
-	if err := a.own(context.Background(), "someone-elses"); err == nil {
+	if _, err := a.own(context.Background(), "someone-elses"); err == nil {
 		t.Fatal("acted on a container the connector did not start")
 	}
-	if err := a.own(context.Background(), "c0ffee"); err == nil {
+	if _, err := a.own(context.Background(), "c0ffee"); err == nil {
 		t.Fatal("acted on a labelled container it never started")
 	}
-	a.End(context.Background())
-	if contains(rt.calls, "remove") || contains(nw.calls, "unplumb") {
+	if err := a.End(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if removed(rt.calls) || contains(nw.calls, "unplumb") {
 		t.Fatalf("removed a labelled container it never started: %v", rt.calls)
 	}
 	if res, _ := a.list(context.Background()); len(res["containers"].([]map[string]any)) != 0 {
@@ -232,7 +266,7 @@ func TestRefusesAContainerItDidNotStart(t *testing.T) {
 	if _, err := a.provision(context.Background(), map[string]any{"image": loadedImage(t, a), "run_id": "run1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.own(context.Background(), "c0ffee"); err != nil {
+	if _, err := a.own(context.Background(), "c0ffee"); err != nil {
 		t.Fatalf("refused its own container: %v", err)
 	}
 }
@@ -396,8 +430,10 @@ func TestAFullDiskAnswersDiskFullExactly(t *testing.T) {
 func TestEndRemovesTheToolboxesAnEarlierProcessLeft(t *testing.T) {
 	a, rt, nw := agent(t)
 	_ = a.Owned.Add("c0ffee")
-	a.End(context.Background())
-	if !reflect.DeepEqual(rt.calls, []string{"remove"}) || !reflect.DeepEqual(nw.calls, []string{"unplumb"}) {
+	if err := a.End(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(rt.calls, []string{"stop c0ffee", "remove c0ffee"}) || !reflect.DeepEqual(nw.calls, []string{"unplumb"}) {
 		t.Fatalf("runtime %v, network %v", rt.calls, nw.calls)
 	}
 }
@@ -538,7 +574,9 @@ func TestDiskUsedIsTheRunningToolboxs(t *testing.T) {
 	if n, running := a.DiskUsed(context.Background()); !running || n != 42 {
 		t.Fatalf("used %d %v", n, running)
 	}
-	a.cleanup(context.Background(), "c0ffee")
+	if err := a.cleanup(context.Background(), "c0ffee"); err != nil {
+		t.Fatal(err)
+	}
 	if _, running := a.DiskUsed(context.Background()); running {
 		t.Fatal("still running after cleanup")
 	}
@@ -559,5 +597,109 @@ func TestImageLoadPrunesTheConnectorsOlderImages(t *testing.T) {
 	newTag, _ := imagecache.Tag(digest)
 	if rt.pruneRepo != imagecache.LocalRepository || !reflect.DeepEqual(rt.pruneKeep, []string{newTag, running}) {
 		t.Fatalf("pruned %s keeping %v", rt.pruneRepo, rt.pruneKeep)
+	}
+}
+
+func removed(calls []string) bool {
+	return slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "remove") })
+}
+
+// Every operation on a container names one the connector started; none
+// acts on "no container", which the bundled runtime would read as all.
+func TestAContainerOperationNeedsTheConnectorsContainer(t *testing.T) {
+	a, _, _ := agent(t)
+	_ = a.Owned.Add("c0ffee")
+	for _, op := range []string{"exec", "exec_script", "write_file", "copy_in", "copy_out", "stop", "cleanup", "alive"} {
+		if _, err := a.target(context.Background(), op, ""); err == nil {
+			t.Errorf("%s with no container_id was allowed", op)
+		}
+	}
+	if id, err := a.target(context.Background(), "cleanup", "c0ffee"); err != nil || id != "c0ffee" {
+		t.Fatalf("its own: %q %v", id, err)
+	}
+	if id, err := a.target(context.Background(), "list", ""); err != nil || id != "" {
+		t.Fatalf("list: %q %v", id, err)
+	}
+}
+
+// Removing some other container of the connector's leaves the running
+// toolbox fenced and supervised.
+func TestCleaningUpAnotherContainerKeepsSupervision(t *testing.T) {
+	a, _, nw := agent(t)
+	stopped := false
+	a.OnStopped = func() { stopped = true }
+	if _, err := a.provision(context.Background(), map[string]any{"image": loadedImage(t, a), "run_id": "run1"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Owned.Add("older")
+	if err := a.cleanup(context.Background(), "older"); err != nil {
+		t.Fatal(err)
+	}
+	if stopped || contains(nw.calls, "unplumb") || a.RunID() != "run1" {
+		t.Fatalf("supervision ended: stopped %v, net %v", stopped, nw.calls)
+	}
+}
+
+// A toolbox the engine failed to remove stays supervised and recorded.
+func TestAFailedRemovalKeepsSupervision(t *testing.T) {
+	a, rt, nw := agent(t)
+	stopped := false
+	a.OnStopped = func() { stopped = true }
+	if _, err := a.provision(context.Background(), map[string]any{"image": loadedImage(t, a), "run_id": "run1"}); err != nil {
+		t.Fatal(err)
+	}
+	rt.failRm = true
+	if err := a.cleanup(context.Background(), "c0ffee"); err == nil {
+		t.Fatal("a failed removal was reported done")
+	}
+	if stopped || contains(nw.calls, "unplumb") || !a.Owned.Has("c0ffee") {
+		t.Fatalf("stopped %v, net %v, recorded %v", stopped, nw.calls, a.Owned.Has("c0ffee"))
+	}
+}
+
+// End stops every toolbox before it removes any, so a slow removal cannot
+// leave another one running; and it says when one could not be removed.
+func TestEndStopsEveryToolboxBeforeRemovingAny(t *testing.T) {
+	a, rt, _ := agent(t)
+	rt.listed = []runtime.Container{{ID: "a1"}, {ID: "b2"}}
+	_ = a.Owned.Add("a1")
+	_ = a.Owned.Add("b2")
+	if err := a.End(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	first := strings.Join(rt.calls[:2], " ")
+	if !strings.Contains(first, "stop a1") || !strings.Contains(first, "stop b2") {
+		t.Fatalf("calls %v", rt.calls)
+	}
+	_ = a.Owned.Add("a1")
+	rt.failRm = true
+	rt.calls = nil
+	if err := a.End(context.Background()); err == nil {
+		t.Fatal("End reported success with a toolbox left")
+	}
+}
+
+// The script's own cleanup runs a program from the toolbox, which the
+// toolbox may have replaced: it gets a short timeout.
+func TestTheScriptCleanupCannotHang(t *testing.T) {
+	a, rt, _ := agent(t)
+	if _, _, err := a.execScript(context.Background(), "c0ffee", map[string]any{}, []byte("echo hi")); err != nil {
+		t.Fatal(err)
+	}
+	if last := rt.timeouts[len(rt.timeouts)-1]; last <= 0 || last > 10*time.Second {
+		t.Fatalf("cleanup timeout %v", last)
+	}
+}
+
+// The toolbox is fenced by its process number; if that number is no longer
+// the toolbox's once fenced, it is removed rather than left unfenced.
+func TestAToolboxWhosePIDChangedIsRemoved(t *testing.T) {
+	a, rt, _ := agent(t)
+	rt.pids = []int{4242, 5151}
+	if _, err := a.provision(context.Background(), map[string]any{"image": loadedImage(t, a), "run_id": "run1"}); err == nil {
+		t.Fatal("kept a toolbox fenced by a number that is not its own")
+	}
+	if !removed(rt.calls) {
+		t.Fatalf("calls %v", rt.calls)
 	}
 }

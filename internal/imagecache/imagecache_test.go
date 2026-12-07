@@ -2,6 +2,7 @@ package imagecache
 
 import (
 	"archive/tar"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -233,5 +234,52 @@ func TestRepositoryDropsTheTagOrDigest(t *testing.T) {
 		if got := Repository(ref); got != want {
 			t.Errorf("%s: %s", ref, got)
 		}
+	}
+}
+
+// HKr names blobs; a name that is not a digest never reaches the disk, so
+// image_have cannot tell HKr which paths exist on the host.
+func TestMissingNeverLooksOutsideTheCache(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "secret"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Open(filepath.Join(root, "cache"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Missing([]string{"../../secret"}); len(got) != 1 {
+		t.Fatalf("a path outside the cache answered as held: %v", got)
+	}
+}
+
+// An upload a stopped connector left half done is deleted at the next start.
+func TestOpenRemovesUnfinishedUploads(t *testing.T) {
+	dir := t.TempDir()
+	partial := filepath.Join(dir, "blobs", ".incoming-123")
+	_ = os.MkdirAll(filepath.Dir(partial), 0o700)
+	_ = os.WriteFile(partial, make([]byte, 1024), 0o600)
+	if _, err := Open(dir, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(partial); err == nil {
+		t.Fatal("an unfinished upload was kept")
+	}
+}
+
+// Blobs in use still count: past the limit, a new one is refused.
+func TestPinnedBlobsCountAgainstTheLimit(t *testing.T) {
+	c, err := Open(t.TempDir(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := []byte("12345678")
+	if err := c.Put(digestOf(a), int64(len(a)), bytes.NewReader(a)); err != nil {
+		t.Fatal(err)
+	}
+	c.Pin([]string{digestOf(a)})
+	b := []byte("abcde")
+	if err := c.Put(digestOf(b), int64(len(b)), bytes.NewReader(b)); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("over the limit with pinned blobs: %v", err)
 	}
 }

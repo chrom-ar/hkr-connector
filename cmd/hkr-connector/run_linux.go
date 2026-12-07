@@ -119,7 +119,10 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 		if runID := a.RunID(); runID != "" {
 			out.add(frame.Header{"t": "toolbox_stopped", "run_id": runID, "reason": reason})
 		}
-		a.End(ctx)
+		if err := a.End(ctx); err != nil {
+			// Still running: the watcher that asked tries again.
+			slog.Error("could not remove the toolbox", "error", err)
+		}
 		flush()
 	}
 	ex.unfenced = func(ctx context.Context) { stopToolbox(ctx, "fence_update_failed") }
@@ -159,12 +162,19 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 	go ex.loop(ctx)
 	// A toolbox an earlier process left is unfenced from here on: nothing
 	// would apply new exclusions or damage control to it.
-	a.End(ctx)
+	if err := a.End(ctx); err != nil {
+		return fmt.Errorf("a toolbox an earlier run left could not be removed: %w", err)
+	}
 	err = client.Run(ctx)
-	// Nothing supervises a toolbox once this process is gone.
-	ectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	// Nothing supervises a toolbox once this process is gone. If one is
+	// left, exit as a failure, even when revoked: systemd starts the
+	// connector again, and it tries again before anything else.
+	ectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	a.End(ectx)
+	if endErr := a.End(ectx); endErr != nil {
+		// Not wrapped: a revoked connector must not exit as done.
+		return fmt.Errorf("%s; and a toolbox could not be removed: %w", err.Error(), endErr)
+	}
 	return err
 }
 

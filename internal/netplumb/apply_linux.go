@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -39,6 +40,9 @@ const (
 // Apply builds the plan. The rules go in while both interfaces are still
 // down, so nothing leaves the namespace unfenced.
 func Apply(ctx context.Context, p Plan) error {
+	if err := notOurNamespace(p.PID); err != nil {
+		return err
+	}
 	_ = Teardown(ctx)
 	pid := strconv.Itoa(p.PID)
 	ns := func(args ...string) []string { return append([]string{"nsenter", "-t", pid, "-n"}, args...) }
@@ -82,6 +86,24 @@ func Apply(ctx context.Context, p Plan) error {
 		if err := run(ctx, nil, s...); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// notOurNamespace refuses a process in the connector's own network
+// namespace: a toolbox's number, reused by a host process, would have the
+// host's network rebuilt as the toolbox's.
+func notOurNamespace(pid int) error {
+	ours, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		return err
+	}
+	theirs, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", pid))
+	if err != nil {
+		return fmt.Errorf("the toolbox's network namespace: %w", err)
+	}
+	if theirs == ours {
+		return fmt.Errorf("process %d is in the host's network namespace, not a toolbox's", pid)
 	}
 	return nil
 }

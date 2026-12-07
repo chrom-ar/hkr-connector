@@ -84,17 +84,14 @@ func (a *Agent) RunID() string {
 
 // Handle implements tunnel.Handler.
 func (a *Agent) Handle(ctx context.Context, r *tunnel.Request) {
-	id := frame.String(r.Args, "container_id")
-	if id != "" {
-		if err := a.own(ctx, id); err != nil {
-			r.Fail(err.Error())
-			return
-		}
+	id, err := a.target(ctx, r.Op, frame.String(r.Args, "container_id"))
+	if err != nil {
+		r.Fail(err.Error())
+		return
 	}
 	var (
 		result map[string]any
 		body   []byte
-		err    error
 	)
 	switch r.Op {
 	case "provision":
@@ -115,7 +112,7 @@ func (a *Agent) Handle(ctx context.Context, r *tunnel.Request) {
 	case "stop":
 		err = a.Runtime.Stop(ctx, id)
 	case "cleanup":
-		a.cleanup(ctx, id)
+		err = a.cleanup(ctx, id)
 	case "alive":
 		var state string
 		if state, err = a.Runtime.State(ctx, id); err == nil {
@@ -172,19 +169,37 @@ func diskFull(err error) bool {
 	return errors.Is(err, syscall.ENOSPC) || err != nil && strings.Contains(err.Error(), syscall.ENOSPC.Error())
 }
 
-// own refuses a container this connector did not start: HKr names
-// containers, and nothing it says reaches any other on the host.
-func (a *Agent) own(ctx context.Context, id string) error {
+// onContainer are the operations that act on a container HKr names.
+var onContainer = map[string]bool{
+	"exec": true, "exec_script": true, "write_file": true, "copy_in": true,
+	"copy_out": true, "stop": true, "cleanup": true, "alive": true,
+}
+
+// target is the full id of the container op acts on, which this connector
+// must have started; "" for an operation on none.
+func (a *Agent) target(ctx context.Context, op, id string) (string, error) {
+	if !onContainer[op] {
+		return "", nil
+	}
+	if id == "" {
+		return "", fmt.Errorf("%s needs a container_id", op)
+	}
+	return a.own(ctx, id)
+}
+
+// own is the full id of a container this connector started that id names:
+// HKr names containers, and nothing it says reaches any other on the host.
+func (a *Agent) own(ctx context.Context, id string) (string, error) {
 	list, err := a.toolboxes(ctx, "hkr.connector", a.ConnectorID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	for _, c := range list {
 		if c.ID == id || strings.HasPrefix(c.ID, id) && len(id) >= 12 {
-			return nil
+			return c.ID, nil
 		}
 	}
-	return fmt.Errorf("container %q is not one this connector started", id)
+	return "", fmt.Errorf("container %q is not one this connector started", id)
 }
 
 func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]any, error) {
@@ -224,22 +239,44 @@ func (a *Agent) provision(ctx context.Context, args map[string]any) (map[string]
 		return nil, fmt.Errorf("could not record the toolbox: %w", err)
 	}
 	pid, err := a.Runtime.PID(ctx, started.ID)
+	var addr netip.Prefix
 	if err == nil {
-		var addr netip.Prefix
-		if addr, err = a.Net.Plumb(ctx, pid); err == nil {
-			a.mu.Lock()
-			a.runID, a.container, a.address, a.image = spec.RunID, started.ID, addr, spec.Image
-			a.mu.Unlock()
-			a.pin()
-			if a.OnStarted != nil {
-				a.OnStarted(pid, spec.RunID)
+		addr, err = a.Net.Plumb(ctx, pid)
+		if err == nil {
+			err = a.stillToolbox(ctx, started.ID, pid)
+			if err != nil {
+				a.Net.Unplumb(ctx)
 			}
-			return map[string]any{"container_id": started.ID, "digest": a.Images.Digest(spec.Image)}, nil
 		}
 	}
-	// Unfenced: it never runs.
-	_ = a.Runtime.Remove(context.WithoutCancel(ctx), started.ID)
-	return nil, fmt.Errorf("could not fence the toolbox: %w", err)
+	if err != nil {
+		// Unfenced: it never runs.
+		if rmErr := a.Runtime.Remove(context.WithoutCancel(ctx), started.ID); rmErr == nil {
+			_ = a.Owned.Forget(started.ID)
+		}
+		return nil, fmt.Errorf("could not fence the toolbox: %w", err)
+	}
+	a.mu.Lock()
+	a.runID, a.container, a.address, a.image = spec.RunID, started.ID, addr, spec.Image
+	a.mu.Unlock()
+	a.pin()
+	if a.OnStarted != nil {
+		a.OnStarted(pid, spec.RunID)
+	}
+	return map[string]any{"container_id": started.ID, "digest": a.Images.Digest(spec.Image)}, nil
+}
+
+// stillToolbox checks, once the fence is in, that pid is still the
+// toolbox's: the fence went into whatever namespace that number had.
+func (a *Agent) stillToolbox(ctx context.Context, id string, pid int) error {
+	now, err := a.Runtime.PID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if now != pid {
+		return fmt.Errorf("the toolbox's process changed from %d to %d while it was fenced", pid, now)
+	}
+	return nil
 }
 
 // loadedAs is the connector's own name for the image HKr names,
@@ -285,7 +322,8 @@ func (a *Agent) execScript(ctx context.Context, id string, args map[string]any, 
 		return nil, nil, err
 	}
 	defer func() {
-		_, _ = a.Runtime.Exec(context.WithoutCancel(ctx), id, runtime.ExecSpec{Cmd: []string{"rm", "-f", path}})
+		// The toolbox may have replaced rm with anything.
+		_, _ = a.Runtime.Exec(context.WithoutCancel(ctx), id, runtime.ExecSpec{Cmd: []string{"rm", "-f", path}, Timeout: 5 * time.Second})
 	}()
 	return a.run(ctx, id, []string{"sh", path}, args)
 }
@@ -463,15 +501,35 @@ func (a *Agent) pin() {
 }
 
 // End removes every toolbox this connector started. Once HKr has revoked it,
-// nothing else will.
-func (a *Agent) End(ctx context.Context) {
+// nothing else will. Every toolbox is stopped first, each on its own
+// deadline, so a slow removal cannot leave another running; a removal that
+// fails is tried again. It reports a toolbox it could not remove.
+func (a *Agent) End(ctx context.Context) error {
 	list, err := a.toolboxes(ctx, "hkr.connector", a.ConnectorID)
 	if err != nil {
-		slog.Error("could not look for toolboxes to remove", "error", err)
+		return fmt.Errorf("could not look for toolboxes to remove: %w", err)
 	}
+	var wg sync.WaitGroup
 	for _, c := range list {
-		a.cleanup(ctx, c.ID)
+		wg.Go(func() {
+			sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			_ = a.Runtime.Stop(sctx, c.ID)
+		})
 	}
+	wg.Wait()
+	var errs []error
+	for _, c := range list {
+		var err error
+		for attempt := range 3 {
+			if err = a.cleanup(ctx, c.ID); err == nil || ctx.Err() != nil {
+				break
+			}
+			time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+		}
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // DiskUsed is how much the running toolbox has written, and false when
@@ -498,20 +556,30 @@ func (a *Agent) toolboxes(ctx context.Context, label, value string) ([]runtime.C
 	return slices.DeleteFunc(list, func(c runtime.Container) bool { return !a.Owned.Has(c.ID) }), err
 }
 
-func (a *Agent) cleanup(ctx context.Context, id string) {
+// cleanup removes a toolbox; if it is the one running, its supervision
+// ends with it, and only once it is gone.
+func (a *Agent) cleanup(ctx context.Context, id string) error {
 	if err := a.Runtime.Remove(ctx, id); err != nil {
-		slog.Error("could not remove the toolbox", "container", id, "error", err)
-	} else if err := a.Owned.Forget(id); err != nil {
+		return fmt.Errorf("could not remove the toolbox %s: %w", id, err)
+	}
+	if err := a.Owned.Forget(id); err != nil {
 		slog.Warn("could not update the record of toolboxes", "error", err)
 	}
-	a.Net.Unplumb(ctx)
 	a.mu.Lock()
-	a.runID, a.container, a.address, a.image = "", "", netip.Prefix{}, ""
+	supervised := a.container == "" || a.container == id
+	if supervised {
+		a.runID, a.container, a.address, a.image = "", "", netip.Prefix{}, ""
+	}
 	a.mu.Unlock()
+	if !supervised {
+		return nil
+	}
+	a.Net.Unplumb(ctx)
 	a.pin()
 	if a.OnStopped != nil {
 		a.OnStopped()
 	}
+	return nil
 }
 
 func (a *Agent) find(ctx context.Context, runID string) (map[string]any, error) {

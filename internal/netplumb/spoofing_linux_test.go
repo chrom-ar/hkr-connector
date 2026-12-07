@@ -428,3 +428,22 @@ func TestTheToolboxCannotForgeLoggedPackets(t *testing.T) {
 		}
 	}
 }
+
+// A process number reused by a host process must not get the fence: the
+// host's own network would be rebuilt as the toolbox's.
+func TestApplyRefusesTheHostsOwnNamespace(t *testing.T) {
+	lab(t)
+	plan := Plan{PID: os.Getpid(), Parent: "lan0", Address: netip.MustParsePrefix("10.77.0.201/24"),
+		Fence: Fence{Boundary: boundary.Boundary{Segments: []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")}}}}
+	if err := Apply(context.Background(), plan); err == nil {
+		t.Fatal("fenced the host's own namespace")
+	}
+	if try("nft", "list", "table", "inet", "hkr") == nil {
+		t.Fatal("the toolbox's rules were installed on the host")
+	}
+	for _, link := range []string{"hkr0p", "hkrm0", "eth1"} {
+		if try("ip", "link", "show", link) == nil {
+			t.Errorf("the toolbox's link %s was made on the host", link)
+		}
+	}
+}

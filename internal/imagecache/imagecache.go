@@ -47,10 +47,16 @@ type Cache struct {
 	pinned map[string]bool
 }
 
-// Open uses dir for blobs, holding at most limit bytes.
+// Open uses dir for blobs, holding at most limit bytes. Uploads an earlier
+// process left unfinished are deleted: none can be in progress yet.
 func Open(dir string, limit int64) (*Cache, error) {
-	if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o700); err != nil {
+	blobs := filepath.Join(dir, "blobs")
+	if err := os.MkdirAll(blobs, 0o700); err != nil {
 		return nil, err
+	}
+	partial, _ := filepath.Glob(filepath.Join(blobs, ".incoming-*"))
+	for _, p := range partial {
+		_ = os.Remove(p)
 	}
 	return &Cache{dir: dir, limit: limit, pinned: map[string]bool{}}, nil
 }
@@ -59,10 +65,15 @@ func (c *Cache) blob(digest string) string {
 	return filepath.Join(c.dir, "blobs", strings.Replace(digest, ":", "-", 1))
 }
 
-// Missing is the digests the cache does not hold, in the order given.
+// Missing is the digests the cache does not hold, in the order given. A
+// name that is not a digest is missing, and never looked up on disk.
 func (c *Cache) Missing(digests []string) []string {
 	missing := []string{}
 	for _, d := range digests {
+		if !validDigest(d) {
+			missing = append(missing, d)
+			continue
+		}
 		if _, err := os.Stat(c.blob(d)); err != nil {
 			missing = append(missing, d)
 		}
@@ -76,7 +87,7 @@ func (c *Cache) Put(digest string, size int64, r io.Reader) error {
 	if !validDigest(digest) {
 		return ErrUnsupportedDigest
 	}
-	if size > c.limit {
+	if size+c.pinnedSize() > c.limit {
 		return ErrTooLarge
 	}
 	tmp, err := os.CreateTemp(filepath.Join(c.dir, "blobs"), ".incoming-*")
@@ -108,6 +119,19 @@ func validDigest(d string) bool {
 	}
 	_, err := hex.DecodeString(hexPart)
 	return err == nil
+}
+
+// pinnedSize is what the blobs in use take, which eviction cannot free.
+func (c *Cache) pinnedSize() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var total int64
+	for d := range c.pinned {
+		if info, err := os.Stat(c.blob(d)); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
 }
 
 // Pin keeps digests from eviction, in place of what was pinned before.
