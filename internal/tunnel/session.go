@@ -22,7 +22,8 @@ const (
 	MaxChunk = frame.MaxFrame - 4096
 )
 
-var errClosed = errors.New("tunnel: session closed")
+// ErrClosed is the session ending, before or during a call.
+var ErrClosed = errors.New("tunnel: session closed")
 
 // Session is one authenticated socket to HKr. Pings and pongs go out ahead
 // of everything else, so a long stream never starves the heartbeat; the
@@ -66,7 +67,7 @@ func (s *Session) close() {
 			r.abort()
 		}
 		for _, h := range s.https {
-			h.fail(errClosed)
+			h.fail(ErrClosed)
 		}
 	})
 }
@@ -100,7 +101,7 @@ func (s *Session) send(ch chan []byte, h frame.Header, body []byte) error {
 	case ch <- b:
 		return nil
 	case <-s.done:
-		return errClosed
+		return ErrClosed
 	}
 }
 
@@ -143,7 +144,7 @@ func (s *Session) next(ctx context.Context) ([]byte, error) {
 	case b := <-s.normal:
 		return b, nil
 	case <-s.done:
-		return nil, errClosed
+		return nil, ErrClosed
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -295,7 +296,7 @@ func (r *Request) Chunk(data []byte) error {
 		}
 		if r.aborted {
 			r.mu.Unlock()
-			return errClosed
+			return ErrClosed
 		}
 		n := min(len(data), r.credit, MaxChunk)
 		r.credit -= n
@@ -357,7 +358,7 @@ func (r *Request) reply(h frame.Header, body []byte) {
 	}
 	r.replied = true
 	r.mu.Unlock()
-	if err := r.s.send(r.s.normal, h, body); err != nil && !errors.Is(err, errClosed) {
+	if err := r.s.send(r.s.normal, h, body); err != nil && !errors.Is(err, ErrClosed) {
 		_ = r.s.send(r.s.normal, frame.Header{"t": "res", "id": r.id, "ok": false,
 			"err": fmt.Sprintf("answer could not be sent: %v", err)}, nil)
 	}

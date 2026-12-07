@@ -143,8 +143,7 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 		slog.Error("the toolbox wrote past its disk limit; stopping it", "limit_gib", opts.diskLimit>>30)
 		stopToolbox(ctx, "disk_limit")
 	})
-	go stopWhenOffline(ctx, offlineLimit, 30*time.Second,
-		func() bool { return client.Session() != nil },
+	go stopWhenOffline(ctx, offlineLimit, 5*time.Second, client.LastHeard,
 		func() bool { return a.RunID() != "" },
 		func(ctx context.Context) {
 			slog.Error("HKr has been unreachable too long; stopping the toolbox", "after", offlineLimit)

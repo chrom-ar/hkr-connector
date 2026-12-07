@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/chrom-ar/hkr-connector/internal/tunnel"
 )
 
 const (
@@ -75,27 +77,53 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = &idleLimited{ReadCloser: r.Body, rc: http.NewResponseController(w), idle: h.bodyIdle}
-	u := h.await(r.Context())
-	if u == nil {
-		unreachable(w)
+	var body []byte // held whole, so it can be sent again
+	inline := r.ContentLength >= 0 && r.ContentLength <= InlineBody
+	if inline {
+		var err error
+		if body, err = io.ReadAll(io.LimitReader(r.Body, InlineBody)); err != nil {
+			unreachable(w)
+			return
+		}
+	}
+	// A call is held while HKr is unreachable, and one whose session drops
+	// before any answer is sent again on the next, within the same hold.
+	until := time.Now().Add(h.hold)
+	for {
+		u := h.await(r.Context(), until)
+		if u == nil {
+			unreachable(w)
+			return
+		}
+		resp, err := h.forward(r, u, body, inline)
+		switch {
+		case errors.Is(err, errTooLarge):
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		case inline && errors.Is(err, tunnel.ErrClosed) && time.Now().Before(until):
+			pause(r.Context())
+			continue
+		case err != nil:
+			unreachable(w)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		relay(w, resp)
 		return
 	}
-	resp, err := h.forward(r, u)
-	switch {
-	case errors.Is(err, errTooLarge):
-		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
-		return
-	case err != nil:
-		unreachable(w)
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-	relay(w, resp)
 }
 
-// forward sends a body of up to InlineBody inside its http_req, and streams
-// a larger or chunked one, up to maxStream.
-func (h handler) forward(r *http.Request, u Upstream) (*http.Response, error) {
+// pause waits a moment before a call is tried again.
+func pause(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(250 * time.Millisecond):
+	}
+}
+
+// forward sends an inline body, of up to InlineBody, inside its http_req,
+// and streams a larger or chunked one from the request, up to maxStream.
+func (h handler) forward(r *http.Request, u Upstream, body []byte, inline bool) (*http.Response, error) {
 	header := http.Header{}
 	for _, k := range forwarded {
 		if vs := r.Header.Values(k); len(vs) > 0 {
@@ -106,11 +134,7 @@ func (h handler) forward(r *http.Request, u Upstream) (*http.Response, error) {
 	if r.URL.RawQuery != "" {
 		path += "?" + r.URL.RawQuery
 	}
-	if r.ContentLength >= 0 && r.ContentLength <= InlineBody {
-		body, err := io.ReadAll(io.LimitReader(r.Body, InlineBody))
-		if err != nil {
-			return nil, err
-		}
+	if inline {
 		return u.HTTP(r.Context(), r.Method, path, header, body)
 	}
 	return u.HTTPStream(r.Context(), r.Method, path, header, &capped{r: r.Body, left: h.maxStream})
@@ -158,10 +182,9 @@ func relay(w http.ResponseWriter, resp *http.Response) {
 	}
 }
 
-// await is the live session, waiting up to the hold for one; nil if HKr
+// await is the live session, waiting until deadline for one; nil if HKr
 // stayed unreachable or the caller left.
-func (h handler) await(ctx context.Context) Upstream {
-	deadline := time.Now().Add(h.hold)
+func (h handler) await(ctx context.Context, deadline time.Time) Upstream {
 	for {
 		if u := h.up(); u != nil {
 			return u

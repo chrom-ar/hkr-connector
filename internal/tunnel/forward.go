@@ -293,7 +293,7 @@ func (s *Session) await(ctx context.Context, id int64, call *httpCall, uploaded 
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				return nil, errClosed
+				return nil, ErrClosed
 			}
 			resp.Body = &cleanupBody{ReadCloser: resp.Body, cleanup: cleanup}
 			return resp, nil
@@ -305,8 +305,8 @@ func (s *Session) await(ctx context.Context, id int64, call *httpCall, uploaded 
 			uploaded = nil
 		case <-s.done:
 			cleanup()
-			call.fail(errClosed)
-			return nil, errClosed
+			call.fail(ErrClosed)
+			return nil, ErrClosed
 		}
 	}
 }

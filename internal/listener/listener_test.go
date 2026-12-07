@@ -13,6 +13,8 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"github.com/chrom-ar/hkr-connector/internal/tunnel"
 )
 
 type fakeUp struct {
@@ -257,5 +259,29 @@ func TestACallWaitsOutAShortOutage(t *testing.T) {
 	rec = serve(h, httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/events", strings.NewReader("{}")))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("past the hold: %d", rec.Code)
+	}
+}
+
+// droppedUp is a session that ends before answering.
+type droppedUp struct{ fakeUp }
+
+func (*droppedUp) HTTP(context.Context, string, string, http.Header, []byte) (*http.Response, error) {
+	return nil, tunnel.ErrClosed
+}
+
+// A call whose session dropped before any answer is sent again on the next
+// session, within the hold: its body is held whole, so nothing is lost.
+func TestACallCutByADropIsSentAgain(t *testing.T) {
+	again := &fakeUp{}
+	var calls atomic.Int32
+	h := handler{up: func() Upstream {
+		if calls.Add(1) == 1 {
+			return &droppedUp{}
+		}
+		return again
+	}, maxStream: MaxStreamBody, slots: make(chan struct{}, 1), bodyIdle: time.Minute, hold: 2 * time.Second}
+	rec := serve(h, httptest.NewRequestWithContext(context.Background(), "POST", "/api/runs/r1/model/v1/messages", strings.NewReader(`{"m":1}`)))
+	if rec.Code != http.StatusAccepted || again.gotBody != `{"m":1}` {
+		t.Fatalf("got %d, resent %q", rec.Code, again.gotBody)
 	}
 }

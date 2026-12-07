@@ -42,25 +42,20 @@ func tryThrice(ctx context.Context, pause time.Duration, update func(context.Con
 	return err
 }
 
-// stopWhenOffline stops the toolbox once HKr has been unreachable for
+// stopWhenOffline stops the toolbox once HKr has not been heard from for
 // limit: revocations and new exclusions arrive only from HKr, so a toolbox
-// cut off from it may not go on.
-func stopWhenOffline(ctx context.Context, limit, every time.Duration, connected, running func() bool, stop func(context.Context)) {
+// cut off from it may not go on. It counts from HKr's last frame, not from
+// when the drop was noticed.
+func stopWhenOffline(ctx context.Context, limit, every time.Duration, lastHeard func() time.Time, running func() bool, stop func(context.Context)) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
-	var down time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
 		}
-		switch {
-		case connected():
-			down = time.Time{}
-		case down.IsZero():
-			down = time.Now()
-		case running() && time.Since(down) >= limit:
+		if running() && time.Since(lastHeard()) >= limit {
 			stop(ctx)
 		}
 	}

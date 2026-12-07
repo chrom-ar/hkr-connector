@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -61,7 +62,19 @@ type Client struct {
 
 	mu      sync.Mutex
 	session *Session
+	heard   atomic.Int64 // when HKr was last heard from, in Unix nanoseconds
 }
+
+// LastHeard is when HKr was last heard from: its last frame, or the
+// client's start before any; now, before Run.
+func (c *Client) LastHeard() time.Time {
+	if n := c.heard.Load(); n != 0 {
+		return time.Unix(0, n)
+	}
+	return time.Now()
+}
+
+func (c *Client) hear() { c.heard.Store(time.Now().UnixNano()) }
 
 // Session is the live one, or nil while disconnected.
 func (c *Client) Session() *Session {
@@ -72,6 +85,7 @@ func (c *Client) Session() *Session {
 
 // Run connects and reconnects until ctx ends or HKr ends the connector.
 func (c *Client) Run(ctx context.Context) error {
+	c.hear()
 	r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0))
 	attempt := 0
 	for {
@@ -129,6 +143,7 @@ func (c *Client) once(ctx context.Context) (up bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	c.hear()
 	c.exclusions(ready)
 
 	s := newSession(ws, c.Handler, seal.NewStream(keys.ClientToServer))
@@ -176,6 +191,7 @@ func (c *Client) once(ctx context.Context) (up bool, err error) {
 		if err != nil {
 			return true, refuse(ws, err)
 		}
+		c.hear()
 		if frame.String(h, "t") == "end" {
 			return true, endError(h)
 		}

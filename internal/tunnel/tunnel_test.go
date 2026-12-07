@@ -734,7 +734,7 @@ func TestAStoppedWriterReleasesEverySender(t *testing.T) {
 	go func() { sent <- s.send(s.normal, frame.Header{"t": "chunk"}, nil) }()
 	select {
 	case err := <-sent:
-		if !errors.Is(err, errClosed) {
+		if !errors.Is(err, ErrClosed) {
 			t.Fatalf("got %v", err)
 		}
 	case <-time.After(time.Second):
@@ -806,7 +806,7 @@ func TestAWaitingUploadIsReleasedWhenTheSessionEnds(t *testing.T) {
 	if err == nil {
 		_ = resp.Body.Close()
 	}
-	if !errors.Is(err, errClosed) {
+	if !errors.Is(err, ErrClosed) {
 		t.Fatalf("await %v", err)
 	}
 	select {
@@ -834,5 +834,27 @@ func TestDrainedWaitsForTheQueues(t *testing.T) {
 	defer cancel()
 	if !s.Drained(ctx) {
 		t.Fatal("never drained")
+	}
+}
+
+// Every frame from HKr counts as hearing from it; before any, the client's
+// start does, so a connector that starts offline is not judged at once.
+func TestLastHeardFollowsHKrsFrames(t *testing.T) {
+	c, f := client(t, "")
+	start := time.Now()
+	run(t, c)
+	if heard := c.LastHeard(); heard.Before(start) {
+		t.Fatalf("last heard %v, before the start", heard)
+	}
+	ws := <-f.ready
+	time.Sleep(50 * time.Millisecond)
+	before := time.Now()
+	f.write(context.Background(), ws, frame.Header{"t": "ping", "id": 1}, nil)
+	deadline := time.Now().Add(2 * time.Second)
+	for c.LastHeard().Before(before) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.LastHeard().Before(before) {
+		t.Fatal("a ping did not count as hearing from HKr")
 	}
 }

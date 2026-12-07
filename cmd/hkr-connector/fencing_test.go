@@ -56,20 +56,25 @@ func TestAFenceUpdateIsTriedThreeTimes(t *testing.T) {
 	}
 }
 
-// Without HKr, revocations and new exclusions cannot arrive: after a while
-// offline the toolbox is stopped, once.
-func TestTheToolboxStopsAfterTooLongOffline(t *testing.T) {
-	var connected, running atomicBool
+// Without HKr, revocations and new exclusions cannot arrive: limit after
+// HKr was last heard, the toolbox is stopped, once. It counts from HKr's
+// last frame, not from when the drop was noticed, which takes a while.
+func TestTheToolboxStopsLimitAfterHKrWasLastHeard(t *testing.T) {
+	var running atomicBool
 	running.set(true)
-	stopped := make(chan struct{}, 4)
+	heard := time.Now().Add(-50 * time.Millisecond)
+	stopped := make(chan time.Time, 4)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go stopWhenOffline(ctx, 60*time.Millisecond, 5*time.Millisecond, connected.get, running.get, func(context.Context) {
+	go stopWhenOffline(ctx, 100*time.Millisecond, 5*time.Millisecond, func() time.Time { return heard }, running.get, func(context.Context) {
 		running.set(false)
-		stopped <- struct{}{}
+		stopped <- time.Now()
 	})
 	select {
-	case <-stopped:
+	case at := <-stopped:
+		if late := at.Sub(heard) - 100*time.Millisecond; late < 0 || late > 30*time.Millisecond {
+			t.Fatalf("stopped %v after the limit", late)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("the toolbox was never stopped")
 	}
@@ -80,22 +85,22 @@ func TestTheToolboxStopsAfterTooLongOffline(t *testing.T) {
 	}
 }
 
-func TestReconnectingInTimeKeepsTheToolbox(t *testing.T) {
-	var connected, running atomicBool
+func TestHearingFromHKrKeepsTheToolbox(t *testing.T) {
+	var running atomicBool
 	running.set(true)
+	var heard atomic.Int64
+	heard.Store(time.Now().UnixNano())
 	stopped := make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go stopWhenOffline(ctx, 80*time.Millisecond, 5*time.Millisecond, connected.get, running.get, func(context.Context) { stopped <- struct{}{} })
-	for range 4 {
-		time.Sleep(50 * time.Millisecond)
-		connected.set(true)
-		time.Sleep(10 * time.Millisecond)
-		connected.set(false)
+	go stopWhenOffline(ctx, 80*time.Millisecond, 5*time.Millisecond, func() time.Time { return time.Unix(0, heard.Load()) }, running.get, func(context.Context) { stopped <- struct{}{} })
+	for range 8 {
+		time.Sleep(30 * time.Millisecond)
+		heard.Store(time.Now().UnixNano())
 	}
 	select {
 	case <-stopped:
-		t.Fatal("stopped although HKr came back each time")
+		t.Fatal("stopped although HKr kept being heard")
 	default:
 	}
 }
