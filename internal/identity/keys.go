@@ -9,7 +9,7 @@ import (
 	"slices"
 )
 
-// Key is one side's private identity: an Ed25519 key and an ML-DSA-44 one.
+// Key is one side's private identity: an Ed25519 key and an ML-DSA-65 one.
 // Both sign everything, so forging it takes breaking both.
 type Key struct {
 	ed25519 ed25519.PrivateKey
@@ -30,7 +30,7 @@ func KeyFromSeeds(seeds []byte) (Key, error) {
 	if len(seeds) != seedsSize {
 		return Key{}, errors.New("not a pair of key seeds")
 	}
-	pq, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), seeds[ed25519.SeedSize:])
+	pq, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seeds[ed25519.SeedSize:])
 	if err != nil {
 		return Key{}, err
 	}
@@ -54,12 +54,12 @@ func (k Key) Sign(message []byte) (string, error) {
 	return base64.StdEncoding.EncodeToString(slices.Concat(ed25519.Sign(k.ed25519, message), pq)), nil
 }
 
-// PublicKey is an Ed25519 public key, then an ML-DSA-44 one.
+// PublicKey is an Ed25519 public key, then an ML-DSA-65 one.
 type PublicKey []byte
 
 const (
-	publicKeySize = ed25519.PublicKeySize + mldsa.MLDSA44PublicKeySize
-	signatureSize = ed25519.SignatureSize + mldsa.MLDSA44SignatureSize
+	publicKeySize = ed25519.PublicKeySize + mldsa.MLDSA65PublicKeySize
+	signatureSize = ed25519.SignatureSize + mldsa.MLDSA65SignatureSize
 )
 
 // String is the key as it goes on the wire.
@@ -71,7 +71,7 @@ func (p PublicKey) Verify(message []byte, sig string) bool {
 	if err != nil || len(p) != publicKeySize || len(raw) != signatureSize {
 		return false
 	}
-	pq, err := mldsa.NewPublicKey(mldsa.MLDSA44(), p[ed25519.PublicKeySize:])
+	pq, err := mldsa.NewPublicKey(mldsa.MLDSA65(), p[ed25519.PublicKeySize:])
 	if err != nil {
 		return false
 	}

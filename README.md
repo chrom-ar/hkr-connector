@@ -133,7 +133,11 @@ toolbox, and HKr resumes its test in a new one.
    sudo hkr-connector enroll --url https://app.hkr.chrom.ar --token …
    ```
 
-   The token is shown once and lasts an hour.
+   The token is shown once and lasts an hour. The connector trusts only
+   HKr's own key, which each release carries, so a proxy in the way cannot
+   pass for HKr. To enroll with another HKr server, add
+   `--hkr-key-sha256` and that server's key fingerprint, checked with its
+   operators.
 3. **Start it:**
 
    ```sh

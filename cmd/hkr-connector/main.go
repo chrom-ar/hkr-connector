@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -81,15 +82,21 @@ func enroll(args []string) error {
 	url := fs.String("url", "", "HKr's address")
 	token := fs.String("token", "", "the one-time token HKr showed")
 	dir := fs.String("state-dir", defaultStateDir, "where the identity is kept")
+	named := fs.String("hkr-key-sha256", "", "trust this HKr key too, by its SHA-256: for an HKr other than the one this release knows")
 	_ = fs.Parse(args)
 	if *url == "" || *token == "" {
 		return errors.New("--url and --token are required")
+	}
+	if *named != "" && !isSHA256(*named) {
+		return errors.New("--hkr-key-sha256 takes the key's SHA-256, 64 hex digits, as HKr shows it")
 	}
 	if err := requireRoot(); err != nil {
 		return err
 	}
 	host, _ := os.Hostname()
-	state, err := identity.Enroll(context.Background(), *url, *token, host, Version, *dir, httpClient())
+	req := identity.Request{URL: *url, Token: *token, Hostname: host, Version: Version,
+		Trust: identity.Trust{Keys: identity.HKrKeys(), Named: *named}}
+	state, err := identity.Enroll(context.Background(), req, *dir, httpClient())
 	if err != nil {
 		return err
 	}
@@ -106,9 +113,19 @@ func status(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("connector %s\nnetwork   %s (%s)\nHKr key   %s…\nsocket    %s\n",
-		state.ConnectorID, state.Engagement.Name, state.Engagement.RootDomain, state.Fingerprint(), state.SocketURL)
+	trust := "built into this release"
+	if state.HKrKeyNamed {
+		trust = "named at enrollment"
+	}
+	fmt.Printf("connector %s\nnetwork   %s (%s)\nHKr key   %s (%s)\nsocket    %s\n",
+		state.ConnectorID, state.Engagement.Name, state.Engagement.RootDomain,
+		identity.Fingerprint(state.ServerPublicKey), trust, state.SocketURL)
 	return nil
+}
+
+func isSHA256(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == 32
 }
 
 func runCmd(args []string) error {
@@ -129,6 +146,9 @@ func runCmd(args []string) error {
 	}
 	state, key, err := identity.Load(*dir)
 	if err != nil {
+		return err
+	}
+	if err := state.Trusted(identity.HKrKeys()); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

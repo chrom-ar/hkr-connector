@@ -20,7 +20,7 @@ const vectorsFile = "testdata/handshake_v4.json"
 type vectors struct {
 	Proto       int    `json:"proto"`
 	ConnectorID string `json:"connector_id"`
-	// Ed25519 seed, then ML-DSA-44 seed.
+	// Ed25519 seed, then ML-DSA-65 seed.
 	ClientSeeds     string `json:"client_seeds_hex"`
 	ClientPublicKey string `json:"client_public_key"`
 	ServerSeeds     string `json:"server_seeds_hex"`

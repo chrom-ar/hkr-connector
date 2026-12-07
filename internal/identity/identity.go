@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,16 +41,24 @@ type State struct {
 	ServerPublicKey PublicKey  `json:"server_public_key"`
 	SocketURL       string     `json:"socket_url"`
 	Engagement      Engagement `json:"engagement"`
+	// HKrKeyNamed is the operator having named the pinned key at
+	// enrollment, rather than the release trusting it.
+	HKrKeyNamed bool `json:"hkr_key_named,omitempty"`
 }
 
-// Fingerprint is the pinned server key, short, for `status`.
-func (s State) Fingerprint() string {
-	return hex.EncodeToString(s.ServerPublicKey)[:16]
+// Request is what enrolling takes.
+type Request struct {
+	URL      string // HKr's address
+	Token    string // the one-time token HKr showed
+	Hostname string
+	Version  string
+	Trust    Trust
 }
 
-// Enroll trades a one-time token for an identity and writes it to dir.
-func Enroll(ctx context.Context, baseURL, token, hostname, ver, dir string, client *http.Client) (State, error) {
-	if err := secure(baseURL); err != nil {
+// Enroll trades a one-time token for an identity and writes it to dir. It
+// pins HKr's key only if the request trusts it.
+func Enroll(ctx context.Context, r Request, dir string, client *http.Client) (State, error) {
+	if err := secure(r.URL); err != nil {
 		return State{}, err
 	}
 	key, err := NewKey()
@@ -59,12 +66,12 @@ func Enroll(ctx context.Context, baseURL, token, hostname, ver, dir string, clie
 		return State{}, err
 	}
 	body, _ := json.Marshal(map[string]string{
-		"token":      token,
+		"token":      r.Token,
 		"public_key": key.Public().String(),
-		"hostname":   hostname,
-		"version":    ver,
+		"hostname":   r.Hostname,
+		"version":    r.Version,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/api/connector/v1/enroll", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(r.URL, "/")+"/api/connector/v1/enroll", bytes.NewReader(body))
 	if err != nil {
 		return State{}, fmt.Errorf("enroll: %w", err)
 	}
@@ -93,7 +100,11 @@ func Enroll(ctx context.Context, baseURL, token, hostname, ver, dir string, clie
 		return State{}, errors.New("enroll: HKr's answer has no usable identity")
 	}
 
-	state := State{answer.ConnectorID, pin, answer.SocketURL, answer.Engagement}
+	named, err := r.Trust.accepts(pin)
+	if err != nil {
+		return State{}, err
+	}
+	state := State{ConnectorID: answer.ConnectorID, ServerPublicKey: pin, SocketURL: answer.SocketURL, Engagement: answer.Engagement, HKrKeyNamed: named}
 	if err := save(dir, state, key); err != nil {
 		return State{}, err
 	}

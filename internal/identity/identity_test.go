@@ -1,7 +1,9 @@
 package identity
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -37,17 +39,18 @@ func TestNonceIs64LowercaseHex(t *testing.T) {
 	}
 }
 
-func TestEnrollWritesStateWith0600(t *testing.T) {
-	server, _ := NewKey()
-	var got map[string]string
-
+// enrollServer answers an enrollment as HKr does, with server's key.
+func enrollServer(t *testing.T, server Key, got *map[string]string) *httptest.Server {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/connector/v1/enroll" || r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &got)
+		if got != nil {
+			_ = json.Unmarshal(body, got)
+		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"connector_id":      "c1",
@@ -59,10 +62,21 @@ func TestEnrollWritesStateWith0600(t *testing.T) {
 			},
 		})
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func request(srv *httptest.Server, trust Trust) Request {
+	return Request{URL: srv.URL, Token: "tok", Hostname: "probe-1", Version: "0.1.0", Trust: trust}
+}
+
+func TestEnrollWritesStateWith0600(t *testing.T) {
+	server, _ := NewKey()
+	var got map[string]string
+	srv := enrollServer(t, server, &got)
 
 	dir := t.TempDir()
-	state, err := Enroll(t.Context(), srv.URL, "tok", "probe-1", "0.1.0", dir, srv.Client())
+	state, err := Enroll(t.Context(), request(srv, Trust{Keys: []PublicKey{server.Public()}}), dir, srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,14 +114,14 @@ func TestEnrollRefusalIsAnError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := Enroll(t.Context(), srv.URL, "tok", "h", "v", t.TempDir(), srv.Client())
+	_, err := Enroll(t.Context(), request(srv, Trust{}), t.TempDir(), srv.Client())
 	if err == nil || !strings.Contains(err.Error(), "used") {
 		t.Fatalf("want the refusal, got %v", err)
 	}
 }
 
 func TestEnrollRefusesPlainHTTPExceptLoopback(t *testing.T) {
-	if _, err := Enroll(t.Context(), "http://hkr.example.com", "tok", "h", "v", t.TempDir(), http.DefaultClient); err == nil ||
+	if _, err := Enroll(t.Context(), Request{URL: "http://hkr.example.com", Token: "tok"}, t.TempDir(), http.DefaultClient); err == nil ||
 		!strings.Contains(err.Error(), "https") {
 		t.Fatalf("enrolled over plain HTTP: %v", err)
 	}
@@ -131,4 +145,102 @@ func TestSaveStateReplacesItWith0600(t *testing.T) {
 	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
 		t.Fatalf("left behind %v", entries)
 	}
+}
+
+// Signatures match the key agreement's strength: ML-DSA-65, NIST category 3.
+func TestKeysAreEd25519AndMLDSA65(t *testing.T) {
+	k, err := NewKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := k.Sign([]byte("m"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(sig)
+	if len(k.Public()) != 32+1952 || len(raw) != 64+3309 {
+		t.Fatalf("public key %d bytes, signature %d", len(k.Public()), len(raw))
+	}
+}
+
+// A proxy that terminates TLS at enrollment cannot get its own key pinned:
+// the release names the keys it trusts.
+func TestEnrollRefusesAKeyThisReleaseDoesNotTrust(t *testing.T) {
+	server, _ := NewKey()
+	trusted, _ := NewKey()
+	dir := t.TempDir()
+	_, err := Enroll(t.Context(), request(enrollServer(t, server, nil), Trust{Keys: []PublicKey{trusted.Public()}}), dir, http.DefaultClient)
+	if err == nil || !strings.Contains(err.Error(), Fingerprint(server.Public())) || !strings.Contains(err.Error(), Fingerprint(trusted.Public())) {
+		t.Fatalf("want a refusal naming both keys, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, StateFile)); err == nil {
+		t.Fatal("an untrusted key was pinned")
+	}
+}
+
+// Another HKr (a lab) is trusted only by naming its key's fingerprint.
+func TestEnrollTrustsOnlyTheKeyTheOperatorNamed(t *testing.T) {
+	server, _ := NewKey()
+	other, _ := NewKey()
+	srv := enrollServer(t, server, nil)
+	if _, err := Enroll(t.Context(), request(srv, Trust{Named: Fingerprint(other.Public())}), t.TempDir(), srv.Client()); err == nil {
+		t.Fatal("enrolled with a key other than the one named")
+	}
+	state, err := Enroll(t.Context(), request(srv, Trust{Named: strings.ToUpper(Fingerprint(server.Public()))}), t.TempDir(), srv.Client())
+	if err != nil || !state.HKrKeyNamed {
+		t.Fatalf("state %+v, %v", state, err)
+	}
+}
+
+// A release can withdraw trust in a key: run refuses it, unless the
+// operator named it at enrollment.
+func TestRunTrustsOnlyAKeyStillBuiltIn(t *testing.T) {
+	pinned, _ := NewKey()
+	other, _ := NewKey()
+	state := State{ConnectorID: "c1", ServerPublicKey: pinned.Public()}
+	if err := state.Trusted([]PublicKey{pinned.Public(), other.Public()}); err != nil {
+		t.Fatal(err)
+	}
+	err := state.Trusted([]PublicKey{other.Public()})
+	if err == nil || !strings.Contains(err.Error(), Fingerprint(pinned.Public())) || !strings.Contains(err.Error(), Fingerprint(other.Public())) {
+		t.Fatalf("want a refusal naming both keys, got %v", err)
+	}
+	state.HKrKeyNamed = true
+	if err := state.Trusted(nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFingerprintIsTheSHA256OfTheWholeKey(t *testing.T) {
+	k, _ := NewKey()
+	sum := sha256.Sum256(k.Public())
+	if Fingerprint(k.Public()) != hex.EncodeToString(sum[:]) {
+		t.Fatal(Fingerprint(k.Public()))
+	}
+}
+
+func TestBuiltInKeysAreWholeKeys(t *testing.T) {
+	keys, err := parseKeys(builtInKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		if len(k) != publicKeySize {
+			t.Fatalf("a built-in key of %d bytes", len(k))
+		}
+	}
+	if _, err := parseKeys("# a comment\nnot base64\n"); err == nil {
+		t.Fatal("a bad line parsed")
+	}
+}
+
+// The release carries HKr production's key, as HKr published its hash.
+func TestTheReleaseTrustsHKrProduction(t *testing.T) {
+	const production = "774f7e45d7c83980c9148d787d0d57b009a44a7860b2aff8a7ba9b49395a5ddf"
+	for _, k := range HKrKeys() {
+		if Fingerprint(k) == production {
+			return
+		}
+	}
+	t.Fatal("HKr production's key is not built in")
 }
