@@ -5,17 +5,23 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
+	"unicode"
+
+	"golang.org/x/term"
 
 	"github.com/chrom-ar/hkr-connector/internal/bundled"
 	"github.com/chrom-ar/hkr-connector/internal/identity"
@@ -71,7 +77,7 @@ func exitCode(err error) (int, string) {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
-  hkr-connector enroll --url https://app.hkr.chrom.ar --token TOKEN
+  hkr-connector enroll --url https://app.hkr.chrom.ar   (asks for the token)
   hkr-connector run
   hkr-connector status
   hkr-connector version`)
@@ -88,12 +94,19 @@ func requireRoot() error {
 func enroll(args []string) error {
 	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
 	url := fs.String("url", "", "HKr's address")
-	token := fs.String("token", "", "the one-time token HKr showed")
+	token := fs.String("token", "", "the one-time token HKr showed; better left out, to be asked for or read from stdin, where no other user can see it")
 	dir := fs.String("state-dir", defaultStateDir, "where the identity is kept")
 	named := fs.String("hkr-key-sha256", "", "trust this HKr key too, by its SHA-256: for an HKr other than the one this release knows")
 	_ = fs.Parse(args)
-	if *url == "" || *token == "" {
-		return errors.New("--url and --token are required")
+	if *url == "" {
+		return errors.New("--url is required")
+	}
+	if *token == "" {
+		t, err := tokenFrom(os.Stdin, os.Stdin)
+		if err != nil {
+			return err
+		}
+		*token = t
 	}
 	if *named != "" && !isSHA256(*named) {
 		return errors.New("--hkr-key-sha256 takes the key's SHA-256, 64 hex digits, as HKr shows it")
@@ -109,8 +122,33 @@ func enroll(args []string) error {
 		return err
 	}
 	fmt.Printf("enrolled as %s for %s (%s). Start it with: hkr-connector run\n",
-		state.ConnectorID, state.Engagement.Name, state.Engagement.RootDomain)
+		plain(state.ConnectorID), plain(state.Engagement.Name), plain(state.Engagement.RootDomain))
 	return nil
+}
+
+// tokenFrom reads the enrollment token: asked for, unechoed, when tty is a
+// terminal, or else the first line of in.
+func tokenFrom(in io.Reader, tty *os.File) (string, error) {
+	var line string
+	if tty != nil && term.IsTerminal(int(tty.Fd())) {
+		fmt.Fprint(os.Stderr, "Enrollment token: ")
+		raw, err := term.ReadPassword(int(tty.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return "", err
+		}
+		line = string(raw)
+	} else {
+		read, err := bufio.NewReader(in).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		line = read
+	}
+	if t := strings.TrimSpace(line); t != "" {
+		return t, nil
+	}
+	return "", errors.New("no enrollment token: paste the one HKr showed, or pipe it in")
 }
 
 func status(args []string) error {
@@ -121,14 +159,30 @@ func status(args []string) error {
 	if err != nil {
 		return err
 	}
+	fmt.Print(statusText(state))
+	return nil
+}
+
+// statusText is what `status` prints: the HKr key first, then names HKr
+// sent, with nothing in them that could write to the terminal.
+func statusText(state identity.State) string {
 	trust := "built into this release"
 	if state.HKrKeyNamed {
 		trust = "named at enrollment"
 	}
-	fmt.Printf("connector %s\nnetwork   %s (%s)\nHKr key   %s (%s)\nsocket    %s\n",
-		state.ConnectorID, state.Engagement.Name, state.Engagement.RootDomain,
-		identity.Fingerprint(state.ServerPublicKey), trust, state.SocketURL)
-	return nil
+	return fmt.Sprintf("HKr key   %s (%s)\nconnector %s\nnetwork   %s (%s)\nsocket    %s\n",
+		identity.Fingerprint(state.ServerPublicKey), trust, plain(state.ConnectorID),
+		plain(state.Engagement.Name), plain(state.Engagement.RootDomain), plain(state.SocketURL))
+}
+
+// plain drops control characters: line breaks and terminal escapes.
+func plain(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func isSHA256(s string) bool {

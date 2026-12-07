@@ -818,3 +818,21 @@ func TestAWaitingUploadIsReleasedWhenTheSessionEnds(t *testing.T) {
 		t.Fatal("the upload is still waiting for window")
 	}
 }
+
+// A last report can wait for what is queued to go out before the session
+// closes.
+func TestDrainedWaitsForTheQueues(t *testing.T) {
+	s := newSession(nil, nil, nil)
+	_ = s.Send(frame.Header{"t": "violations"}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if s.Drained(ctx) {
+		t.Fatal("drained with a frame still queued")
+	}
+	go func() { time.Sleep(30 * time.Millisecond); <-s.control }()
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if !s.Drained(ctx) {
+		t.Fatal("never drained")
+	}
+}

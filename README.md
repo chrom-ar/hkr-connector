@@ -131,14 +131,16 @@ toolbox, and HKr resumes its test in a new one.
 1. **Add the network in HKr**, under *Domains → Test an internal network
    instead*. Name it, give its internal domain (say `corp.internal`), and
    list anything to leave out.
-2. **Create an enrollment command** on the network's page and run it on
-   the machine:
+2. **Create an enrollment token** on the network's page, then run this on
+   the machine and paste the token when asked:
 
    ```sh
-   sudo hkr-connector enroll --url https://app.hkr.chrom.ar --token …
+   sudo hkr-connector enroll --url https://app.hkr.chrom.ar
    ```
 
-   The token is shown once and lasts an hour. The connector trusts only
+   The token is shown once and lasts an hour. It can also be piped in
+   (`… | sudo hkr-connector enroll --url …`); `--token` works too, but puts
+   it where other users of the machine can see it while it runs. The connector trusts only
    HKr's own key, which each release carries, so a proxy in the way cannot
    pass for HKr. To enroll with another HKr server, add
    `--hkr-key-sha256` and that server's key fingerprint, checked with its

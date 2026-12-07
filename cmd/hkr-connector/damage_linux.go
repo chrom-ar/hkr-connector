@@ -16,6 +16,7 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/health"
 	"github.com/chrom-ar/hkr-connector/internal/netplumb"
 	"github.com/chrom-ar/hkr-connector/internal/nsnflog"
+	"github.com/chrom-ar/hkr-connector/internal/tally"
 	"github.com/chrom-ar/hkr-connector/internal/tunnel"
 )
 
@@ -34,6 +35,14 @@ type damage struct {
 	policy  health.Policy
 	// macOf finds a host's hardware address, nil for none or the gateway's.
 	macOf func(context.Context, netip.Addr) net.HardwareAddr
+	// install puts holds in the toolbox's fence; measure probes a host.
+	install func(context.Context, int, netplumb.Holds) error
+	measure func(context.Context, health.ProbeTarget) health.Probe
+	// unfenced stops the toolbox when its holds cannot be installed.
+	unfenced func(context.Context)
+	// applying serializes updates of the holds: one that read the states
+	// before a new halt must not land after the one that installed it.
+	applying sync.Mutex
 
 	mu      sync.Mutex
 	run     *damageRun
@@ -55,7 +64,13 @@ type damageRun struct {
 }
 
 func newDamage(client *tunnel.Client, enforced func() boundary.Boundary) *damage {
-	return &damage{client: client, enforce: enforced, policy: health.Balanced}
+	return &damage{client: client, enforce: enforced, policy: health.Balanced, install: netplumb.UpdateHealth, measure: health.Measure}
+}
+
+// keeps says which hosts keep their place among the targets: the paced
+// ones, still probed. A halted host is not probed again until released.
+func (d *damage) keeps(m *health.Monitor) func(netip.Addr) bool {
+	return func(a netip.Addr) bool { return m.State(a) == health.Paced }
 }
 
 func (d *damage) current() *damageRun {
@@ -72,7 +87,7 @@ func (d *damage) start(ctx context.Context, pid int, runID string) {
 	r := &damageRun{
 		id: runID, pid: pid, cancel: cancel,
 		monitor:    monitor,
-		targets:    health.NewTargets(maxProbed, func(a netip.Addr) bool { return monitor.State(a) != health.OK }),
+		targets:    health.NewTargets(maxProbed, d.keeps(monitor)),
 		handshakes: health.NewHandshakes(),
 		kick:       make(chan struct{}, 1),
 		macs:       map[netip.Addr]net.HardwareAddr{},
@@ -129,16 +144,29 @@ func (d *damage) sampled(r *damageRun, p nsnflog.Packet) {
 	}
 }
 
+// minRoundGap spaces out probe rounds that slow handshakes call for: a
+// scanned host decides how slow they are.
+const minRoundGap = time.Second
+
 func (d *damage) probeLoop(ctx context.Context, r *damageRun) {
 	t := time.NewTicker(healthProbeEvery)
 	defer t.Stop()
+	var last time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		case <-r.kick:
+			if wait := minRoundGap - time.Since(last); wait > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
 		}
+		last = time.Now()
 		d.refreshScope()
 		r.handshakes.Expire(time.Now())
 		d.probeAll(ctx, r)
@@ -150,13 +178,14 @@ func (d *damage) probeAll(ctx context.Context, r *damageRun) {
 	var wg sync.WaitGroup
 	changes := make(chan health.Item, maxProbed)
 	for _, tg := range r.targets.Due(time.Now()) {
-		if r.monitor.State(tg.Host) == health.Halted {
+		// Excluded since it was found: no longer probed from the host.
+		if r.monitor.State(tg.Host) == health.Halted || !d.allows(tg.Host) {
 			continue
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if it, changed := r.monitor.Observe(tg.Host, health.Measure(ctx, tg)); changed {
+			if it, changed := r.monitor.Observe(tg.Host, d.measure(ctx, tg)); changed {
 				changes <- it
 			}
 		}()
@@ -170,12 +199,17 @@ func (d *damage) probeAll(ctx context.Context, r *damageRun) {
 	if len(items) == 0 || ctx.Err() != nil {
 		return
 	}
-	d.apply(ctx, r)
-	d.report(r, items)
+	// HKr hears of a pace or a halt only once it is in place.
+	if d.apply(ctx, r) == nil {
+		d.report(r, items)
+	}
 }
 
-// apply puts the run's paced and halted hosts in the toolbox's fence.
-func (d *damage) apply(ctx context.Context, r *damageRun) {
+// apply puts the run's paced and halted hosts in the toolbox's fence. If
+// they cannot be, after a few tries, the toolbox is stopped.
+func (d *damage) apply(ctx context.Context, r *damageRun) error {
+	d.applying.Lock()
+	defer d.applying.Unlock()
 	halted := r.monitor.InState(health.Halted)
 	r.macMu.Lock()
 	haltedMACs(halted, r.macs, func(a netip.Addr) net.HardwareAddr {
@@ -185,10 +219,14 @@ func (d *damage) apply(ctx context.Context, r *damageRun) {
 		return d.macOf(ctx, a)
 	})
 	r.macMu.Unlock()
-	err := netplumb.UpdateHealth(ctx, r.pid, d.holdsOf(r))
-	if err != nil {
-		slog.Error("could not pace or halt a degrading host", "error", err)
+	err := tryThrice(ctx, 200*time.Millisecond, func(ctx context.Context) error { return d.install(ctx, r.pid, d.holdsOf(r)) })
+	if err != nil && ctx.Err() == nil {
+		slog.Error("could not pace or halt a degrading host; stopping the toolbox", "error", err)
+		if d.unfenced != nil {
+			d.unfenced(context.WithoutCancel(ctx))
+		}
 	}
+	return err
 }
 
 // holds is what the run holds the toolbox to, for a fence that replaces
@@ -210,19 +248,23 @@ func (d *damage) holdsOf(r *damageRun) netplumb.Holds {
 	return netplumb.Holds{Halted: halted, HaltedMACs: macs, Paced: r.monitor.InState(health.Paced), PaceLimit: d.policy.PaceLimit}
 }
 
-// report sends items to HKr. One that cannot go now is not lost: every
-// host that ever left ok is sent again on the next connect.
+// report sends items to HKr, in pages that fit a frame. One that cannot go
+// now is not lost: every host that ever left ok is sent again on the next
+// connect.
 func (d *damage) report(r *damageRun, items []health.Item) {
 	s := d.client.Session()
 	if s == nil {
 		return
 	}
-	list := make([]any, len(items))
+	list := make([]map[string]any, len(items))
 	for i, it := range items {
 		list[i] = healthItem(r.id, it)
 	}
-	if err := s.Send(frame.Header{"t": "target_health", "items": list}, nil); err != nil {
-		slog.Warn("could not report a host's health; it goes again on reconnect", "error", err)
+	for _, page := range tally.Pages(list) {
+		if err := s.Send(frame.Header{"t": "target_health", "items": page}, nil); err != nil {
+			slog.Warn("could not report a host's health; it goes again on reconnect", "error", err)
+			return
+		}
 	}
 }
 
@@ -252,8 +294,9 @@ func (d *damage) Release(ctx context.Context, runID string, addr netip.Addr) boo
 	if !ok {
 		return false
 	}
-	d.apply(ctx, r)
-	d.report(r, []health.Item{it})
+	if d.apply(ctx, r) == nil {
+		d.report(r, []health.Item{it})
+	}
 	return true
 }
 

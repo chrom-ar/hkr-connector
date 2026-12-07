@@ -8,6 +8,9 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/chrom-ar/hkr-connector/internal/boundary"
+	"github.com/chrom-ar/hkr-connector/internal/violations"
 )
 
 // stillDropped is what the fence refuses during a run: what it refused
@@ -121,4 +124,54 @@ func haltedMACs(halted []netip.Addr, known map[netip.Addr]net.HardwareAddr, reso
 		}
 	}
 	return out
+}
+
+// refusalReason is why the fence refused e, as HKr shows it: "excluded"
+// whenever an excluded device is involved, by address or hardware address,
+// as destination, source or claim; "halted" only after that.
+func refusalReason(b boundary.Boundary, dropped []net.HardwareAddr, halted func(netip.Addr) bool, e violations.Event) string {
+	isDropped := func(m net.HardwareAddr) bool {
+		return m != nil && slices.ContainsFunc(dropped, func(d net.HardwareAddr) bool { return bytes.Equal(d, m) })
+	}
+	for _, a := range []netip.Addr{e.Addr, e.Src, e.Claimed} {
+		if a.IsValid() && b.Excludes(a) {
+			return violations.Excluded
+		}
+	}
+	if isDropped(e.DstMAC) || isDropped(e.SrcMAC) {
+		return violations.Excluded
+	}
+	if halted(e.Addr) {
+		return "halted"
+	}
+	return violations.NotInScope
+}
+
+// coalescer runs fn at most once an interval however often it is poked,
+// and always once after the last poke.
+type coalescer struct {
+	every time.Duration
+	fn    func()
+
+	mu      sync.Mutex
+	pending bool
+}
+
+func newCoalescer(every time.Duration, fn func()) *coalescer {
+	return &coalescer{every: every, fn: fn}
+}
+
+func (c *coalescer) poke() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending {
+		return
+	}
+	c.pending = true
+	time.AfterFunc(c.every, func() {
+		c.mu.Lock()
+		c.pending = false
+		c.mu.Unlock()
+		c.fn()
+	})
 }

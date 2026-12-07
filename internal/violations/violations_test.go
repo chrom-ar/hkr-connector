@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -204,5 +205,44 @@ func TestUnrecordedRefusalsAreReported(t *testing.T) {
 	items := a.Flush("run1")
 	if len(items) != 1 || items[0]["reason"] != Unrecorded || items[0]["address"] != "*" || items[0]["count"] != 5 {
 		t.Fatalf("got %v", items)
+	}
+}
+
+// A refusal keeps who the packet claimed to be from, and what address a
+// neighbour advertisement claimed: the toolbox impersonating an excluded
+// device is reported as such.
+func TestParseKeepsTheSourceAndAClaim(t *testing.T) {
+	p := ipv4("10.0.0.50", 17, 9)
+	copy(p[12:16], netip.MustParseAddr("10.0.0.9").AsSlice())
+	if e, ok := Parse(p, nil); !ok || e.Src != netip.MustParseAddr("10.0.0.9") {
+		t.Fatalf("source %+v %v", e, ok)
+	}
+	na := make([]byte, 40+24)
+	na[0], na[6] = 0x60, 58
+	copy(na[8:24], netip.MustParseAddr("fe80::77").AsSlice())
+	copy(na[24:40], netip.MustParseAddr("fe80::50").AsSlice())
+	na[40] = 136
+	copy(na[48:64], netip.MustParseAddr("fd12::9").AsSlice())
+	if e, ok := Parse(na, nil); !ok || e.Claimed != netip.MustParseAddr("fd12::9") {
+		t.Fatalf("claim %+v %v", e, ok)
+	}
+}
+
+// Pages are cut by size, not count: long run ids and IPv6 addresses still
+// fit every page in a frame.
+func TestLargeItemsStillFitTheirPages(t *testing.T) {
+	a := NewAggregator(10000, reasonFor(b()))
+	now := time.Now()
+	for i := range 3000 {
+		a.Add(Event{Addr: netip.AddrFrom16([16]byte{0xfd, 0x12, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, byte(i >> 16), byte(i >> 8), byte(i), 0xff, 0xff}), Protocol: "sctp", Port: 65535}, now)
+	}
+	for _, p := range tally.Pages(a.Flush(strings.Repeat("r", 200))) {
+		list := make([]any, len(p))
+		for i, it := range p {
+			list[i] = it
+		}
+		if _, err := frame.Encode(frame.Header{"t": "violations", "items": list}, nil); err != nil {
+			t.Fatalf("a page of %d does not fit: %v", len(p), err)
+		}
 	}
 }

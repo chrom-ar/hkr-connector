@@ -9,6 +9,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/chrom-ar/hkr-connector/internal/boundary"
+	"github.com/chrom-ar/hkr-connector/internal/violations"
 )
 
 func hw(s string) net.HardwareAddr {
@@ -166,5 +169,51 @@ func TestHaltedHostsAreRefusedByTheirMACOnce(t *testing.T) {
 	haltedMACs(halted, known, resolve)
 	if asked != 3 {
 		t.Fatalf("asked %d times; the found one should be kept", asked)
+	}
+}
+
+// A refusal is "excluded" whenever an excluded device is involved, by
+// address or hardware address, as destination, source or claim; "halted"
+// only otherwise.
+func TestARefusalNamesTheExcludedDeviceFirst(t *testing.T) {
+	b := boundary.Boundary{
+		Segments: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")},
+		Excluded: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/32")},
+	}
+	dropped := []net.HardwareAddr{hw("aa:00:00:00:00:09")}
+	halted := func(a netip.Addr) bool {
+		return a == netip.MustParseAddr("10.0.0.50") || a == netip.MustParseAddr("10.0.0.9")
+	}
+	ip := netip.MustParseAddr
+	for name, c := range map[string]struct {
+		e    violations.Event
+		want string
+	}{
+		"to excluded":       {violations.Event{Addr: ip("10.0.0.9")}, violations.Excluded},
+		"from excluded":     {violations.Event{Addr: ip("10.0.0.60"), Src: ip("10.0.0.9")}, violations.Excluded},
+		"claims excluded":   {violations.Event{Addr: ip("10.0.0.60"), Claimed: ip("10.0.0.9")}, violations.Excluded},
+		"to excluded MAC":   {violations.Event{Addr: ip("10.0.0.60"), DstMAC: hw("aa:00:00:00:00:09")}, violations.Excluded},
+		"from excluded MAC": {violations.Event{Addr: ip("10.0.0.60"), SrcMAC: hw("aa:00:00:00:00:09")}, violations.Excluded},
+		"to halted":         {violations.Event{Addr: ip("10.0.0.50")}, "halted"},
+		"to outside":        {violations.Event{Addr: ip("198.51.100.7")}, violations.NotInScope},
+	} {
+		if got := refusalReason(b, dropped, halted, c.e); got != c.want {
+			t.Errorf("%s: %s, want %s", name, got, c.want)
+		}
+	}
+}
+
+// A burst of changes updates the fence at most once an interval, and the
+// last change is never left out.
+func TestFenceUpdatesAreCoalesced(t *testing.T) {
+	var runs atomic.Int32
+	c := newCoalescer(100*time.Millisecond, func() { runs.Add(1) })
+	for range 50 {
+		c.poke()
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if n := runs.Load(); n < 1 || n > 3 {
+		t.Fatalf("%d updates for a burst of 50", n)
 	}
 }

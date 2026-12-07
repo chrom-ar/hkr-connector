@@ -175,3 +175,15 @@ func TestOnlyATimeoutOrCloseEndsAProbe(t *testing.T) {
 		}
 	}
 }
+
+// Forged frames cannot grow the table without end: past its cap, new
+// addresses are not taken.
+func TestTheTableHasACap(t *testing.T) {
+	tb := NewTable()
+	for i := range maxHosts + 10 {
+		tb.Learn(boundary.Neighbour{IP: netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), MAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}})
+	}
+	if n := len(tb.All()); n != maxHosts {
+		t.Fatalf("kept %d addresses", n)
+	}
+}

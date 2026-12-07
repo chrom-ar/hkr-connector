@@ -44,6 +44,10 @@ var ErrImageMissing = errors.New("image_missing")
 // ErrNoRuntime is neither Docker nor Podman answering.
 var ErrNoRuntime = errors.New("neither Docker nor Podman answers")
 
+// ErrEngineSilent is Docker or Podman there, but too slow to answer: worth
+// waiting for, not replacing.
+var ErrEngineSilent = errors.New("the container engine is there but does not answer yet")
+
 //go:embed seccomp_default.json
 var seccompDefault []byte
 
@@ -70,6 +74,7 @@ func DefaultSockets() []string {
 
 // DetectIn is the first engine that answers on one of sockets.
 func DetectIn(sockets []string) (*Engine, error) {
+	silent := false
 	for _, sock := range sockets {
 		if _, err := os.Stat(sock); err != nil {
 			continue
@@ -81,6 +86,12 @@ func DetectIn(sockets []string) (*Engine, error) {
 		if err == nil {
 			return e, nil
 		}
+		// Something listens but did not answer in time; a socket nothing
+		// listens on (refused) is left over and counts as no engine.
+		silent = silent || errors.Is(err, context.DeadlineExceeded)
+	}
+	if silent {
+		return nil, ErrEngineSilent
 	}
 	return nil, ErrNoRuntime
 }

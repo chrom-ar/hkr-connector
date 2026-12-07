@@ -15,13 +15,18 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/tally"
 )
 
-// Event is one refused packet. DstMAC is set when it was refused as an
-// Ethernet frame, at the egress hook.
+// Event is one refused packet. DstMAC and SrcMAC are set when it was
+// refused as an Ethernet frame, at the egress hook. Src is who the packet
+// claimed to come from, and Claimed the address a neighbour advertisement
+// claimed, if any.
 type Event struct {
 	Addr     netip.Addr
 	Protocol string
 	Port     int
 	DstMAC   net.HardwareAddr
+	SrcMAC   net.HardwareAddr
+	Src      netip.Addr
+	Claimed  netip.Addr
 }
 
 // Reasons HKr shows for a refusal.
@@ -46,13 +51,20 @@ func Parse(p []byte, dst net.HardwareAddr) (Event, bool) {
 			return Event{}, false
 		}
 		addr := netip.AddrFrom4([4]byte(p[16:20]))
-		return Event{addr, proto(p[9]), ipv4Port(p), dst}, true
+		return Event{Addr: addr, Protocol: proto(p[9]), Port: ipv4Port(p), DstMAC: dst, Src: netip.AddrFrom4([4]byte(p[12:16]))}, true
 	case 6:
 		if len(p) < 40 {
 			return Event{}, false
 		}
-		addr := netip.AddrFrom16([16]byte(p[24:40]))
-		return Event{addr, proto(p[6]), port(p, 40, p[6]), dst}, true
+		e := Event{
+			Addr: netip.AddrFrom16([16]byte(p[24:40])), Protocol: proto(p[6]), Port: port(p, 40, p[6]),
+			DstMAC: dst, Src: netip.AddrFrom16([16]byte(p[8:24])),
+		}
+		// A neighbour advertisement's target, right after the header.
+		if p[6] == 58 && len(p) >= 64 && p[40] == 136 {
+			e.Claimed = netip.AddrFrom16([16]byte(p[48:64]))
+		}
+		return e, true
 	}
 	return Event{}, false
 }

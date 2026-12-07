@@ -68,6 +68,8 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 	fence := &plumber{scope: sc, ifaces: opts.interfaces}
 	ex := newExclusions(sc, opts.interfaces, fence.gateway(ctx), client)
 	fence.dropped = ex.Dropped
+	// A device excluded since the last look is found before it is fenced.
+	fence.beforeRun = func(ctx context.Context) { ex.refresh(ctx, true) }
 	ex.refresh(ctx, true)
 	report := ex.report()
 	slog.Info("boundary", "segments", report["segments"], "excluded", report["excluded"])
@@ -92,10 +94,7 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 		return found[0].MAC
 	}
 	reason := func(e violations.Event) string {
-		if dmg.Halted(e.Addr) {
-			return "halted"
-		}
-		return ex.Reason(e)
+		return refusalReason(sc.Enforced(), ex.Dropped(), dmg.Halted, e)
 	}
 	reporter := newReporter(client, reason, sc.Enforced)
 	owned, err := agent.OpenRecord(filepath.Join(opts.stateDir, "toolboxes.json"))
@@ -139,6 +138,7 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 		flush()
 	}
 	ex.unfenced = func(ctx context.Context) { stopToolbox(ctx, "fence_update_failed") }
+	dmg.unfenced = ex.unfenced
 	go stopWhenOver(ctx, opts.diskLimit, time.Minute, a.DiskUsed, func(ctx context.Context) {
 		slog.Error("the toolbox wrote past its disk limit; stopping it", "limit_gib", opts.diskLimit>>30)
 		stopToolbox(ctx, "disk_limit")
@@ -169,6 +169,8 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 		if tightened {
 			ex.refence(ctx)
 		}
+		// Look the new exclusions' devices up now, not at the next timer.
+		go ex.refresh(ctx, true)
 		ex.ReportNow()
 	}
 	go reporter.flushLoop(ctx)
@@ -178,7 +180,22 @@ func run(ctx context.Context, opts runOptions, state identity.State, key identit
 	if err := a.End(ctx); err != nil {
 		return fmt.Errorf("a toolbox an earlier run left could not be removed: %w", err)
 	}
-	err = client.Run(ctx)
+	// The session outlives a stop by the last report: it closes once that
+	// went out.
+	clientCtx, closeClient := context.WithCancel(context.WithoutCancel(ctx))
+	defer closeClient()
+	go func() {
+		select {
+		case <-ctx.Done():
+			reporter.lastReport()
+		case <-clientCtx.Done():
+		}
+		closeClient()
+	}()
+	err = client.Run(clientCtx)
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	// Nothing supervises a toolbox once this process is gone. If one is
 	// left, exit as a failure, even when revoked: systemd starts the
 	// connector again, and it tries again before anything else.
@@ -233,6 +250,8 @@ type plumber struct {
 	scope   *scope.Scope
 	ifaces  []string // as runOptions has them
 	dropped func() []net.HardwareAddr
+	// beforeRun looks excluded devices up before a toolbox is fenced.
+	beforeRun func(context.Context)
 }
 
 // gateway is the router of the toolbox's segment; zero for none.
@@ -250,6 +269,9 @@ func (p *plumber) Plumb(ctx context.Context, pid int) (netip.Prefix, error) {
 		return netip.Prefix{}, err
 	}
 	gw := defaultGateway(ctx, seg)
+	if p.beforeRun != nil {
+		p.beforeRun(ctx)
+	}
 	fence := hostFence(ctx, p.scope.BeginRun(), p.dropped())
 	usable := func(a netip.Addr) bool {
 		return fence.Boundary.Allows(a) && !slices.Contains(fence.Host, a) && !slices.Contains(fence.Routers, a)
@@ -404,6 +426,9 @@ func (r *reporter) refused(p nsnflog.Packet) {
 	}
 	dst, network := p.Split()
 	if e, ok := violations.Parse(network, dst); ok {
+		if frame, ok := p.Frame(); ok {
+			e.SrcMAC = slices.Clone(net.HardwareAddr(frame[6:12]))
+		}
 		r.refusals.Add(e, now)
 		return
 	}
@@ -440,15 +465,32 @@ func (r *reporter) flushLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		s := r.client.Session()
-		r.mu.Lock()
-		runID := r.runID
-		r.mu.Unlock()
-		if s == nil || runID == "" {
-			continue // kept, up to the caps, until HKr is back
-		}
-		send(s, "violations", r.refusals.Flush(runID), r.refusals.Requeue)
-		send(s, "l2_activity", r.l2.Flush(runID, r.boundary().Allows), r.l2.Requeue)
+		r.flush()
+	}
+}
+
+// flush sends what was counted, if HKr is there; otherwise it is kept, up
+// to the caps, until HKr is back.
+func (r *reporter) flush() *tunnel.Session {
+	s := r.client.Session()
+	r.mu.Lock()
+	runID := r.runID
+	r.mu.Unlock()
+	if s == nil || runID == "" {
+		return nil
+	}
+	send(s, "violations", r.refusals.Flush(runID), r.refusals.Requeue)
+	send(s, "l2_activity", r.l2.Flush(runID, r.boundary().Allows), r.l2.Requeue)
+	return s
+}
+
+// lastReport sends what was counted since the last flush and waits, up to
+// a few seconds, for it to go out: a stop must not lose it.
+func (r *reporter) lastReport() {
+	if s := r.flush(); s != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		s.Drained(ctx)
 	}
 }
 

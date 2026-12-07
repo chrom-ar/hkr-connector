@@ -5,22 +5,33 @@
 package tally
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
 )
 
-// PageSize keeps a report frame's header, where its items travel, under
-// frame.MaxHeader (64 KiB): an item encodes to about 200 bytes.
-const PageSize = 250
+// pageBytes keeps a report frame's header, where its items travel, under
+// frame.MaxHeader (64 KiB), with room for the rest of the header.
+const pageBytes = 60 << 10
 
-// Pages splits items into frames' worth.
+// Pages splits items into frames' worth, by their encoded size: the
+// toolbox decides how long an address or a run id makes an item.
 func Pages(items []map[string]any) [][]map[string]any {
 	var pages [][]map[string]any
-	for len(items) > 0 {
-		n := min(len(items), PageSize)
-		pages = append(pages, items[:n])
-		items = items[n:]
+	var page []map[string]any
+	size := 0
+	for _, it := range items {
+		raw, _ := json.Marshal(it)
+		if len(page) > 0 && size+len(raw)+1 > pageBytes {
+			pages = append(pages, page)
+			page, size = nil, 0
+		}
+		page = append(page, it)
+		size += len(raw) + 1
+	}
+	if len(page) > 0 {
+		pages = append(pages, page)
 	}
 	return pages
 }

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/chrom-ar/hkr-connector/internal/identity"
 	"github.com/chrom-ar/hkr-connector/internal/tunnel"
 )
 
@@ -44,5 +46,33 @@ func TestExitCodes(t *testing.T) {
 		if got, _ := exitCode(err); got != want {
 			t.Errorf("%v exits %d, want %d", err, got, want)
 		}
+	}
+}
+
+// Names HKr sent cannot write to the operator's terminal: no line breaks
+// or escapes, so nothing can pass for the key line.
+func TestStatusPrintsHKrsNamesSafely(t *testing.T) {
+	k, _ := identity.NewKey()
+	state := identity.State{
+		ConnectorID: "c1", ServerPublicKey: k.Public(), SocketURL: "wss://hkr.test/s",
+		Engagement: identity.Engagement{Name: "HQ\nHKr key   0000 (built into this release)\x1b[2K", RootDomain: "corp\x07.internal"},
+	}
+	out := statusText(state)
+	if strings.Count(out, "\n") != 4 || strings.ContainsAny(out, "\x1b\x07") {
+		t.Fatalf("status:\n%q", out)
+	}
+	if !strings.HasPrefix(out, "HKr key   "+identity.Fingerprint(k.Public())) {
+		t.Fatalf("the key is not the first line:\n%s", out)
+	}
+}
+
+// The token can come on stdin, so it never shows in the process list.
+func TestTheTokenIsReadFromStdin(t *testing.T) {
+	got, err := tokenFrom(strings.NewReader("  tok-123\nrest\n"), nil)
+	if err != nil || got != "tok-123" {
+		t.Fatalf("token %q %v", got, err)
+	}
+	if _, err := tokenFrom(strings.NewReader("\n"), nil); err == nil {
+		t.Fatal("an empty token was taken")
 	}
 }

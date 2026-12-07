@@ -131,9 +131,13 @@ func ReadAgain(err error) bool {
 	return !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, net.ErrClosed)
 }
 
-// maxPerHost caps the hardware addresses kept for one address, so a flood of
-// forged frames cannot grow the table without end.
-const maxPerHost = 8
+// maxPerHost caps the hardware addresses kept for one address, and
+// maxHosts the addresses, so a flood of forged frames cannot grow the table
+// without end.
+const (
+	maxPerHost = 8
+	maxHosts   = 16384
+)
 
 // Table is what the connector has learned: every hardware address seen for
 // each address, up to maxPerHost, so a forged frame never replaces the real
@@ -171,6 +175,9 @@ func (t *Table) Learn(found ...boundary.Neighbour) bool {
 		ip := n.IP.Unmap()
 		e := t.known[ip]
 		if e == nil {
+			if len(t.known) >= maxHosts {
+				continue
+			}
 			e = &entry{}
 			t.known[ip] = e
 		}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 
@@ -73,6 +74,21 @@ func (s *Session) close() {
 // Send queues a frame of the connector's own: violations, the boundary.
 func (s *Session) Send(h frame.Header, body []byte) error {
 	return s.send(s.control, h, body)
+}
+
+// Drained reports whether everything queued went out before ctx ended, so
+// a last report is written before the session closes.
+func (s *Session) Drained(ctx context.Context) bool {
+	for len(s.prio)+len(s.control)+len(s.normal) > 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-s.done:
+			return false
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return true
 }
 
 func (s *Session) send(ch chan []byte, h frame.Header, body []byte) error {

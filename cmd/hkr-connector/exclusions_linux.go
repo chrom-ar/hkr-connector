@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"net"
@@ -19,7 +18,6 @@ import (
 	"github.com/chrom-ar/hkr-connector/internal/netplumb"
 	"github.com/chrom-ar/hkr-connector/internal/scope"
 	"github.com/chrom-ar/hkr-connector/internal/tunnel"
-	"github.com/chrom-ar/hkr-connector/internal/violations"
 )
 
 const (
@@ -42,6 +40,7 @@ type exclusions struct {
 
 	mu       sync.Mutex
 	pid      int              // the plumbed toolbox; 0 for none
+	updates  *coalescer       // of its refused MACs, at most once a second
 	self     net.HardwareAddr // its eth0
 	held     []net.HardwareAddr
 	reported map[string]any
@@ -91,17 +90,6 @@ func (e *exclusions) fence(ctx context.Context) netplumb.Fence {
 	return f
 }
 
-// Reason is why the fence refused a packet, as HKr shows it.
-func (e *exclusions) Reason(ev violations.Event) string {
-	if e.scope.Enforced().Excludes(ev.Addr) {
-		return violations.Excluded
-	}
-	if ev.DstMAC != nil && slices.ContainsFunc(e.Dropped(), func(m net.HardwareAddr) bool { return bytes.Equal(m, ev.DstMAC) }) {
-		return violations.Excluded
-	}
-	return violations.NotInScope
-}
-
 // report is the `boundary` frame's content now: what is enforced, with the
 // hosts known, and the exclusions HKr sent, verbatim.
 func (e *exclusions) report() map[string]any {
@@ -132,10 +120,17 @@ func (e *exclusions) ReportNow() {
 	}
 }
 
-// learn records found; a changed set reaches the running fence at once.
-func (e *exclusions) learn(ctx context.Context, found ...boundary.Neighbour) {
-	if e.table.Learn(found...) {
-		e.apply(ctx)
+// learn records found; a changed set reaches the running fence within a
+// second, however many frames a LAN host forges.
+func (e *exclusions) learn(found ...boundary.Neighbour) {
+	if !e.table.Learn(found...) {
+		return
+	}
+	e.mu.Lock()
+	updates := e.updates
+	e.mu.Unlock()
+	if updates != nil {
+		updates.poke()
 	}
 }
 
@@ -177,7 +172,7 @@ func (e *exclusions) update(ctx context.Context, what string, change func(contex
 // exclusions.
 func (e *exclusions) refresh(ctx context.Context, probe bool) {
 	if found, err := neighbours.HostTable(ctx, e.scope.Enforced().Interfaces); err == nil {
-		e.learn(ctx, found...)
+		e.learn(found...)
 	} else {
 		slog.Warn("could not read the neighbour table", "error", err)
 	}
@@ -190,7 +185,7 @@ func (e *exclusions) refresh(ctx context.Context, probe bool) {
 			slog.Warn("could not probe the excluded hosts", "interface", iface, "error", err)
 			continue
 		}
-		e.learn(ctx, found...)
+		e.learn(found...)
 	}
 }
 
@@ -250,10 +245,11 @@ func (e *exclusions) watch(ctx context.Context, pid int) {
 	}
 	e.mu.Lock()
 	e.pid, e.self, e.held, e.cancel = pid, self, nil, cancel
+	e.updates = newCoalescer(time.Second, func() { e.apply(wctx) })
 	e.mu.Unlock()
 	// Anything learned, or narrowed, since the toolbox was plumbed.
 	e.refence(wctx)
-	go neighbours.ListenSeen(wctx, pid, netplumb.SeenGroup, func(n boundary.Neighbour) { e.learn(wctx, n) })
+	go neighbours.ListenSeen(wctx, pid, netplumb.SeenGroup, func(n boundary.Neighbour) { e.learn(n) })
 }
 
 func (e *exclusions) stop() {
@@ -263,5 +259,5 @@ func (e *exclusions) stop() {
 		e.cancel()
 		e.cancel = nil
 	}
-	e.pid, e.self, e.held = 0, nil, nil
+	e.pid, e.self, e.held, e.updates = 0, nil, nil, nil
 }
