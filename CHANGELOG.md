@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `enroll` starts the connector: with the package's systemd unit it
+  enables and restarts the service; otherwise it says to run
+  `sudo hkr-connector run`. `--no-start` enrolls only.
+
 ## 0.1.1
 
 - A revoked or superseded connector's service reads as stopped, not failed.

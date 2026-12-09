@@ -88,7 +88,7 @@ the Mac by Ethernet, for the same reason as above.
    limactl shell hkr
    ```
 
-   In the VM, start it as a service (`systemctl`), never in the
+   In the VM, enroll starts it as a service. Never run it in the
    foreground: the service tests only the LAN, while `hkr-connector run`
    alone would also take Lima's own network, which leads to your Mac.
 
@@ -156,12 +156,10 @@ toolbox, and HKr resumes its test in a new one.
    pass for HKr. To enroll with another HKr server, add
    `--hkr-key-sha256` and that server's key fingerprint, checked with its
    operators.
-3. **Start it:**
-
-   ```sh
-   sudo systemctl enable --now hkr-connector   # installed from a package
-   sudo hkr-connector run                      # or in the foreground
-   ```
+3. **It starts by itself.** Installed from a package, enroll starts the
+   `hkr-connector` service, and it shows up in HKr as connected within a
+   minute. Otherwise enroll says what to run, `sudo hkr-connector run`.
+   Add `--no-start` to enroll only.
 
    It reports to HKr what it can reach: every private segment this machine
    is on, minus what you left out. HKr shows that as the record of what you

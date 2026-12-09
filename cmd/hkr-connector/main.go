@@ -97,6 +97,7 @@ func enroll(args []string) error {
 	token := fs.String("token", "", "the one-time token HKr showed; better left out, to be asked for or read from stdin, where no other user can see it")
 	dir := fs.String("state-dir", defaultStateDir, "where the identity is kept")
 	named := fs.String("hkr-key-sha256", "", "trust this HKr key too, by its SHA-256: for an HKr other than the one this release knows")
+	noStart := fs.Bool("no-start", false, "enroll only; start it later")
 	_ = fs.Parse(args)
 	if *url == "" {
 		return errors.New("--url is required")
@@ -121,8 +122,13 @@ func enroll(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("enrolled as %s for %s (%s). Start it with: hkr-connector run\n",
+	fmt.Printf("Enrolled as %s for %s (%s).\n",
 		plain(state.ConnectorID), plain(state.Engagement.Name), plain(state.Engagement.RootDomain))
+	if *noStart {
+		fmt.Println("Start it with: sudo systemctl enable --now hkr-connector, or sudo hkr-connector run")
+		return nil
+	}
+	fmt.Println(hostService().start(*dir))
 	return nil
 }
 
