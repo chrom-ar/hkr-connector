@@ -1,5 +1,7 @@
 # hkr-connector
 
+[Español](README.es.md)
+
 Lets [HKr](https://app.hkr.chrom.ar) test a network from the inside:
 intranet hosts, internal web apps, cameras, printers, NAS boxes, anything
 the cloud cannot reach.
@@ -55,7 +57,7 @@ sudo dnf install hkr-connector
 ```
 
 The packages install `hkr-connector` and a systemd unit, `hkr-connector`,
-which they do not start: enroll first (see *Use*).
+which enrolling starts (see *Use*).
 
 ### Raspberry Pi
 
