@@ -19,10 +19,7 @@ ejecutarlo. Consulta [docs/security.md](docs/security.md) (en inglés).
 
 ## Qué necesitas
 
-- Linux 5.16 o posterior, amd64 o arm64. Por ahora, el contenedor de
-  herramientas de HKr funciona solo en amd64: en arm64, como una Raspberry
-  Pi o un Mac con Apple Silicon, el conector se instala y se registra, pero
-  HKr todavía no puede lanzar análisis a través de él.
+- Linux 5.16 o posterior, amd64 o arm64.
 - Docker o Podman, si los tienes. Sin ninguno de los dos, el conector
   ejecuta el contenedor por sí mismo, con un entorno de ejecución que lleva
   incluido (crun, fijado y verificado), que necesita cgroup v2 y overlayfs,
