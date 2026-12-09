@@ -148,11 +148,12 @@ se elimina el contenedor en marcha, y HKr retoma la prueba en uno nuevo.
 
 ## Uso
 
-1. **Añade la red en HKr**, desde la página de dominios, con la opción de
-   probar una red interna. Ponle un nombre, indica su dominio interno (por
-   ejemplo, `corp.internal`) y enumera lo que quieras dejar fuera.
-2. **Crea el comando de registro** en la página de la red: te da un comando
-   para ejecutar en la máquina y una credencial para pegar cuando la pida:
+1. **Añade la red en HKr**, en *Dominios → Probar una red interna*. Ponle
+   un nombre, indica su dominio interno (por ejemplo, `corp.internal`) y
+   enumera lo que quieras dejar fuera.
+2. **Regístralo:** en la página de la red, pulsa *Crear comando de
+   registro*. Te da un comando para ejecutar en la máquina y una
+   credencial para pegar cuando la pida:
 
    ```sh
    sudo hkr-connector enroll --url https://app.hkr.chrom.ar
@@ -181,7 +182,7 @@ se elimina el contenedor en marcha, y HKr retoma la prueba en uno nuevo.
 | `hkr-connector status` | Muestra a qué red sirve y en qué clave de HKr confía |
 | `hkr-connector version` | Muestra su versión |
 
-**Revocarlo** (con el botón de revocar en la página de la red) lo detiene
+**Revocarlo** (con el botón *Revocar* en la página de la red) lo detiene
 al instante y termina cualquier análisis en curso en esa red. Elimina su
 contenedor y termina con el estado 3, y systemd lo deja detenido. El
 conector elimina su contenedor siempre que se detiene, y también cuando
