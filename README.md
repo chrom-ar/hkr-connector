@@ -139,14 +139,14 @@ toolbox, and HKr resumes its test in a new one.
 1. **Add the network in HKr**, under *Domains → Test an internal network
    instead*. Name it, give its internal domain (say `corp.internal`), and
    list anything to leave out.
-2. **Create an enrollment token** on the network's page, then run this on
-   the machine and paste the token when asked:
+2. **Create the enrollment command** on the network's page: it gives you
+   a command to run on the machine and a token to paste when it asks:
 
    ```sh
    sudo hkr-connector enroll --url https://app.hkr.chrom.ar
    ```
 
-   The token is shown once and lasts an hour. It can also be piped in
+   The token is shown once, works for an hour, and enrolls one machine. It can also be piped in
    (`… | sudo hkr-connector enroll --url …`); `--token` works too, but puts
    it where other users of the machine can see it while it runs. The connector trusts only
    HKr's own key, which each release carries, so a proxy in the way cannot
@@ -169,7 +169,8 @@ toolbox, and HKr resumes its test in a new one.
 | `hkr-connector status` | Shows which network it serves and the HKr key it trusts |
 | `hkr-connector version` | Prints its version |
 
-**Revoking** it in HKr stops it at once. It removes its toolbox and exits
+**Revoking** it (the Revoke button on the network's page) stops it at once
+and ends any scan running on that network. It removes its toolbox and exits
 with status 3, and systemd leaves it stopped. The connector removes its
 toolbox whenever it stops, and also when it has not reached HKr for
 15 minutes, since a revocation or a new exclusion could not reach it then.
