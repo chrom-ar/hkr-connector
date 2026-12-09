@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 - `enroll` starts the connector: with the package's systemd unit it
   enables and restarts the service; otherwise it says to run
