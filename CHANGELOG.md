@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Built with Go 1.27.5 and newer libraries, which fix security flaws in Go's
+  standard library. We found no way to use them against a connector.
+
 ## 0.1.2
 
 - `enroll` starts the connector: with the package's systemd unit it
