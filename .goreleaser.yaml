@@ -95,11 +95,13 @@ nfpms:
       rpm:
         dependencies: [iproute]
 
-changelog:
-  # Release notes come from CHANGELOG.md, written for the people who run it.
-  disable: true
+# Release notes come from CHANGELOG.md, through --release-notes. Don't set
+# changelog.disable: it makes GoReleaser ignore that file.
 
+# A draft: chrom-ar/packages' scripts/sign-release.sh signs and publishes it.
 release:
+  draft: true
+  replace_existing_draft: true
   github:
     owner: chrom-ar
     name: hkr-connector

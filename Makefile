@@ -107,7 +107,7 @@ reproduce: crun
 # Cuts a release: make release bumps the patch version of the last tag
 # (0.4.0 -> 0.4.1); BUMP=minor or BUMP=major for bigger steps, or V=1.2.3.
 # Renames CHANGELOG.md's "## Unreleased" to the version, commits, tags
-# and pushes; CI publishes.
+# and pushes; CI builds a draft, to be signed.
 BUMP ?= patch
 LAST := $(shell git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')
 NEXT := $(shell echo "$(or $(LAST),0.0.0)" | awk -F. -v b="$(BUMP)" '{ \
@@ -127,7 +127,8 @@ release:
 	git commit -qm "Release v$(V)" CHANGELOG.md
 	git tag "v$(V)"
 	git push -q origin master "v$(V)"
-	@echo "Pushed v$(V); CI publishes it: gh run watch"
+	@echo "Pushed v$(V); CI builds a draft: gh run watch"
+	@echo "Then sign and publish it, from chrom-ar/packages: scripts/sign-release.sh hkr-connector $(V)"
 
 release-check:
 	$(TOOL) goreleaser check

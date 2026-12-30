@@ -1,9 +1,10 @@
 name: release
 
-# Pushing a tag like v1.2.3 builds and publishes a release: Linux binaries
-# (amd64, arm64), .deb and .rpm packages, checksums and a signed provenance
-# attestation, then has chrom-ar/packages rebuild the apt and dnf
-# repositories. Release notes are the tag's section of CHANGELOG.md.
+# Pushing a tag like v1.2.3 builds a draft release: Linux binaries (amd64,
+# arm64), .deb and .rpm packages, checksums and a signed provenance
+# attestation. Release notes are the tag's section of CHANGELOG.md. A person
+# signs and publishes it with chrom-ar/packages' scripts/sign-release.sh,
+# which then updates apt and dnf.
 
 on:
   push:
@@ -51,9 +52,3 @@ jobs:
       - uses: actions/attest-build-provenance@v4
         with:
           subject-checksums: dist/checksums.txt
-      # Rebuilds the apt and dnf repositories at packages.chrom.ar
-      # (chrom-ar/packages). PACKAGES_TOKEN has Contents write there.
-      - name: Update the apt and dnf repositories
-        env:
-          GH_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
-        run: gh api repos/chrom-ar/packages/dispatches -f event_type=release

@@ -195,5 +195,5 @@ make check   # gofmt, tidy, vet, staticcheck, golangci-lint, tests, govulncheck,
 docker run --rm --privileged -v "$PWD":/src -w /src golang:1.27 make netns-deps netns
              # the boundary itself, as root in Linux
 make deps    # dependencies with newer versions; make update takes them
-make release # tags the next version from CHANGELOG.md's Unreleased section; CI publishes
+make release # tags the next version from CHANGELOG.md's Unreleased section; CI builds a draft to sign
 ```
